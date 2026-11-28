@@ -482,15 +482,19 @@ struct MailModelOutcomeTests {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
         for cut in [true, false] {
+            // The Mac reader reads the text in this process and cuts it itself, at `maxReaderCharacters`.
+            let body = String(repeating: "a", count: cut ? MailModel.maxReaderCharacters + 1 : 20)
             let transport = ScriptedTransport {
-                try modelMail($0, read: { answer(#"{"path":null,"html":null,"body_unavailable":false,"truncated":\#(cut)}"#) })
+                try modelMail($0, read: { answer(#"{"text":"\#(body)","body_unavailable":false,"truncated":false}"#) })
             }
             let model = await loadedModel(transport, readerFolder: folder)
             for _ in 0..<400 {
-                if case .ready = model.reader { break }
+                if case .readyText = model.reader { break }
                 try await Task.sleep(for: .milliseconds(10))
             }
-            guard case .ready = model.reader else { Issue.record("the reader never became ready: \(model.reader)"); continue }
+            guard case .readyText(_, let shown, _) = model.reader else { Issue.record("the reader never became ready: \(model.reader)"); continue }
+            #expect(shown.hasSuffix("\u{2026}") == cut)
+            #expect(transport.calls.contains(["message", "read", "7", "--text", "--links", "--json"]))
             #expect(model.readerTruncated == cut)
             await model.openExpandedInMail()
             #expect(transport.calls.contains(["open", "7", "--json"]))

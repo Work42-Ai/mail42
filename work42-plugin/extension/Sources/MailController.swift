@@ -713,7 +713,8 @@ nonisolated extension MailCtl {
         }
 
         /// One message with its body: the text, the sanitised HTML document, or just the headers.
-        func message(_ id: Int64, mode: ReadMode = .text) async throws -> MessageContent {
+        /// - Parameter links: in `.text` mode, keep the address of each link of an HTML-only message (`MailBodyMessage.readerText`).
+        func message(_ id: Int64, mode: ReadMode = .text, links: Bool = false) async throws -> MessageContent {
             let limit = configuration.maxMessageBytes
             return try await withIndex { index, reader -> MessageContent in
                 guard let envelope = try index.envelope(id: id) else { throw MailIndexError.notFound("message \(id)") }
@@ -728,7 +729,7 @@ nonisolated extension MailCtl {
                     bodyUnavailable: parsed?.bodyUnavailable ?? true, mode: mode)
                 if let parsed {
                     switch mode {
-                    case .text: content.text = parsed.plainText
+                    case .text: content.text = links ? parsed.readerText : parsed.plainText
                     case .html: content.html = MailBodySanitizer.render(message: parsed, id: id)
                     case .headers: break
                     }

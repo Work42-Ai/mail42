@@ -246,7 +246,7 @@ nonisolated final class MailCtlDirectTransport: MailTransport, Sendable {
             let written = try await controller.read(id, mode: mode, out: file)
             return try Self.success(["path": JSON.orNull(written.path), "body_unavailable": written.bodyUnavailable] as [String: Any])
         }
-        let message = try await controller.message(id, mode: mode)
+        let message = try await controller.message(id, mode: mode, links: args.contains("--links"))
         return try Self.success([
             "envelope": JSON.envelope(message.envelope),
             "headers": message.headers,

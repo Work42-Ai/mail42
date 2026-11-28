@@ -391,15 +391,11 @@ private struct MailBodyView: View {
         case .loading:
             ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
         case .ready(let id, let url, _):
-            #if os(macOS)
-            if MailReaderSurface.rendersWebView {
-                MailWebBody(model: model, services: services, id: id, url: url)
-            } else {
-                MailTextBody(url: url)
-            }
-            #else
+            // Only made while `MailReaderSurface.rendersWebView` is true (the Mac's default is `.readyText`).
             MailWebBody(model: model, services: services, id: id, url: url)
-            #endif
+        case .readyText(_, let text, let key):
+            // Keyed by the message: opening another one makes a new reader, so nothing of the last one can show under it.
+            MailTextBody(text: text).id(key)
         #if os(iOS)
         case .readyHTML(_, let html, let key):
             MailHTMLBody(html: html).id(key)
@@ -434,46 +430,18 @@ enum MailReaderSurface {
     static let rendersWebView = false
 }
 
-/// A message as text: the written page fetched from the artifact server, reduced by `MailBodyHTMLText`. No web view.
+/// A message as text, already read and cut by the model (`MailModel.prepareText`): its text part, or its HTML as text with the
+/// links' addresses kept (`Join meeting (https://…)`), selectable so they can be copied. No web view, no fetch.
 private struct MailTextBody: View {
-    let url: URL
-    @State private var text: String?
-    @State private var failed = false
-
-    /// A newsletter can be megabytes of text; a Text view that long stalls.
-    private static let maxCharacters = 200_000
+    let text: String
 
     var body: some View {
-        Group {
-            if let text {
-                ScrollView {
-                    Text(text)
-                        .font(.system(size: DT.f12))
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(DT.s20)
-                }
-            } else if failed {
-                MailPlaceholder(
-                    symbol: "exclamationmark.triangle", title: "Couldn\u{2019}t show the message",
-                    text: "Open it in Mail to read it.")
-            } else {
-                ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-        }
-        .task(id: url) {
-            text = nil
-            failed = false
-            do {
-                let (data, _) = try await URLSession.shared.data(from: url)
-                let html = String(decoding: data, as: UTF8.self)
-                let plain = await Task.detached(priority: .userInitiated) { MailBodyHTMLText.plain(from: html) }.value
-                text = MailBodyHTMLText.clipped(plain, to: Self.maxCharacters)
-            } catch is CancellationError {
-                return
-            } catch {
-                failed = true
-            }
+        ScrollView {
+            Text(verbatim: text)
+                .font(.system(size: DT.f12))
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(DT.s20)
         }
     }
 }
