@@ -391,7 +391,7 @@ private struct MailBodyView: View {
         case .loading:
             ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
         case .ready(let id, let url, _):
-            MailWebBody(model: model, services: services, id: id, url: url)
+            MailWebBody(model: model, services: services, id: id, url: url, attempt: model.readerAttempt)
         case .readyText(_, let text, let key):
             // The Mac shows text only when this message's HTML couldn't be prepared or shown: say so, with Retry.
             // Keyed by the message: opening another one makes a new reader, so nothing of the last one can show under it.
@@ -465,12 +465,19 @@ private struct MailWebBody: View {
     let services: SessionServices
     let id: Int64
     let url: URL
+    /// Which showing of the message this is (`MailModel.readerAttempt`); a failure is reported against it.
+    let attempt: Int
     /// The reader's tabs as they are now, from `services.browser.tabs`; nil until the surface exists.
     @State private var browser: BrowserTabsState?
+    @State private var navigation = MailReaderNavigation()
+    /// The attempt whose page was seen at the tab's live address.
+    @State private var seen: MailReaderNavigation.Page?
+
+    private var page: MailReaderNavigation.Page { .init(id: id, url: url, attempt: attempt) }
 
     var body: some View {
         BrowserSurface(
-            // `url` loads the first message; a later one is shown by `showCurrent` below.
+            // `url` loads the first message; a later one is shown by `observe` below.
             spec: BrowserSurfaceSpec(url: url, dataStoreKey: "mail42-reader", title: "Mail42", icon: "envelope"),
             cacheKey: MailReaderSurface.cacheKey,
             services: services,
@@ -482,26 +489,41 @@ private struct MailWebBody: View {
             }
         )
         .browserChromeHostOwned(true)
+        // The loop only keeps the latest state: this view's `id`, `url` and `attempt` change while the loop runs, and a closure
+        // started earlier would act on the ones it began with. What to do about a state is decided in `observe`, on the current view.
         .task {
-            for await state in services.browser.tabs {
-                browser = state
-                showCurrent()
-            }
+            for await state in services.browser.tabs { browser = state }
         }
-        .onAppear { showCurrent() }
-        .onChange(of: url) { showCurrent() }
+        .onChange(of: browser) { observe() }
+        .onChange(of: page) { observe() }
+        .onAppear { observe() }
+        // A page whose address never shows (it didn't load, or the host never took it) is read as text, once the wait is over.
+        .task(id: page) { await watchLoad(of: page) }
     }
 
-    /// Points the live web view at this message. A web view that doesn't exist yet is built on `url`; one already on it is left alone.
-    private func showCurrent() {
-        guard let browser, let tab = browser.activeTabId ?? browser.tabs.first?.id,
-              browser.tabs.first(where: { $0.id == tab })?.url != url
-        else { return }
+    /// Points the live web view at this message, once per attempt (`MailReaderNavigation`): a link the person follows in the
+    /// message moves the tab's address and must not send it back. A web view that doesn't exist yet is built on `url`.
+    private func observe() {
+        guard let browser else { return }
+        if MailReaderNavigation.isShowing(url, address: browser.address) { seen = page }
+        guard let tab = browser.activeTabId ?? browser.tabs.first?.id else { return }
+        let tabURL = browser.tabs.first(where: { $0.id == tab })?.url
+        guard navigation.step(for: page, tabURL: tabURL, address: browser.address) == .navigate else { return }
+        let attempt = page
         Task {
             // The host refusing to point the web view at the page is a rendering failure: this message falls back to text.
-            do { try await services.browser.updateTab(tab, title: nil, url: url, icon: nil) }
-            catch { model.readerRenderingFailed(id: id) }
+            do { try await services.browser.updateTab(tab, title: nil, url: attempt.url, icon: nil) }
+            catch { model.readerRenderingFailed(id: attempt.id, attempt: attempt.attempt) }
         }
+    }
+
+    /// The extension can't see the web view's load status (`services.browser` reports tabs and their live address, nothing
+    /// about loading or failing); what it can see is whether the address ever became this page's.
+    private func watchLoad(of watched: MailReaderNavigation.Page) async {
+        try? await Task.sleep(for: MailReaderNavigation.loadDeadline)
+        guard !Task.isCancelled, seen != watched else { return }
+        if MailReaderNavigation.isShowing(watched.url, address: browser?.address ?? "") { return }
+        model.readerRenderingFailed(id: watched.id, attempt: watched.attempt)
     }
 }
 

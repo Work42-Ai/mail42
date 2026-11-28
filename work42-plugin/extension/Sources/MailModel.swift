@@ -66,6 +66,9 @@ private struct ReaderEntry {
     var text: String? = nil
     /// The paired Mac cut a very long body: the page is its first part only.
     var truncated = false
+    /// Read as text because the page couldn't be made. The model marks the message when the entry is stored, not when it is
+    /// made: an attempt that was cancelled meanwhile must change nothing.
+    var fellBack = false
     var unavailable: Bool { file == nil && html == nil && text == nil }
 }
 
@@ -127,6 +130,9 @@ final class MailModel {
     private var readerTask: Task<Void, Never>?
     private var threadTask: Task<Void, Never>?
     private var readerGeneration = 0
+    /// The attempt the reader on screen belongs to: new each time a message is shown (opened, opened again, Retry). A failure
+    /// the web view reports names its attempt, so one that comes late can't act on a newer showing of the same message.
+    private(set) var readerAttempt = 0
     private var listGeneration = 0
     private var isLoadingMore = false
 
@@ -965,9 +971,10 @@ final class MailModel {
         return textFallback.contains(id)
     }
 
-    /// The reader's web view couldn't show message `id`'s page: that message (only) is read as text from now on, until Retry.
-    func readerRenderingFailed(id: Int64) {
-        guard case .ready(let current, _, _) = reader, current == id else { return }
+    /// The reader's web view couldn't show message `id`'s page, in attempt `attempt` (`readerAttempt` when it was asked): that
+    /// message (only) is read as text from now on, until Retry. A report about an attempt that is no longer the one on screen is dropped.
+    func readerRenderingFailed(id: Int64, attempt: Int) {
+        guard case .ready(let current, _, _) = reader, current == id, attempt == readerAttempt else { return }
         textFallback.insert(id)
         evict(id)
         showReader(id: id)
@@ -976,6 +983,7 @@ final class MailModel {
     private func showReader(id: Int64) {
         readerGeneration += 1
         let generation = readerGeneration
+        readerAttempt = generation
         prefetchTask?.cancel()
         if let entry = readerCache[id] {
             if entry.theme == CanvasTheme.tokensCSS().hashValue {   // already written in this theme: show it at once
@@ -1051,9 +1059,12 @@ final class MailModel {
         } catch let failure as MailFailure where failure.code == "fda_denied" || failure.code == "not_found" {
             throw failure                                           // the text would fail the same way
         } catch {
-            // The page couldn't be made (no folder, no server, a write that failed): this message only is read as text.
-            textFallback.insert(id)
-            return try await prepareText(id: id, priority: priority)
+            // The page couldn't be made (no folder, no server, a write that failed): this message only is read as text. An attempt
+            // that was cancelled meanwhile (another message picked, the tile gone) decides nothing; `store` marks the message.
+            try Task.checkCancellation()
+            var entry = try await prepareText(id: id, priority: priority)
+            entry.fellBack = true
+            return entry
         }
     }
 
@@ -1182,6 +1193,7 @@ final class MailModel {
 
     private func store(_ entry: ReaderEntry, id: Int64, becomesNewest: Bool = true) {
         readerCache[id] = entry
+        if entry.fellBack { textFallback.insert(id) }
         readerOrder.removeAll { $0 == id }
         if becomesNewest { readerOrder.append(id) } else { readerOrder.insert(id, at: 0) }
         while readerOrder.count > Self.keptReaders, let oldest = readerOrder.first, oldest != selectedID {

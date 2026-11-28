@@ -385,6 +385,17 @@ private nonisolated func pagesMail(_ arguments: [String]) throws -> MailCLIResul
     try modelMail(arguments, read: { try pageOrText(arguments) })
 }
 
+/// Two messages (7 and 8) in the list and the thread, each a page or text as the reader asks.
+private nonisolated func twoMessages(_ arguments: [String]) throws -> MailCLIResult {
+    let second = modelEnvelope.replacingOccurrences(of: "\"id\":7,", with: "\"id\":8,")
+    if arguments.first == "envelope" { return answer("[\(modelEnvelope),\(second)]") }
+    if arguments.count > 2, arguments[0] == "message", arguments[1] == "thread" { return answer("[\(modelEnvelope),\(second)]") }
+    return try pagesMail(arguments)
+}
+
+/// Lets a closure built before the model exists reach it.
+@MainActor private final class ModelBox { var model: MailModel? }
+
 private func readerTestFolder() throws -> URL {
     let folder = URL(fileURLWithPath: "/tmp/mail42-model-test-\(UUID().uuidString.prefix(8))", isDirectory: true)
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -636,13 +647,73 @@ struct MailModelOutcomeTests {
         let transport = ScriptedTransport { try pagesMail($0) }
         let model = await loadedModel(transport, readerFolder: folder)
         try await waitFor { if case .ready = model.reader { return true }; return false }
-        model.readerRenderingFailed(id: 99)
+        let attempt = model.readerAttempt
+        model.readerRenderingFailed(id: 99, attempt: attempt)
         guard case .ready = model.reader else { Issue.record("a report about another message changed the reader: \(model.reader)"); return }
-        model.readerRenderingFailed(id: 7)
+        model.readerRenderingFailed(id: 7, attempt: attempt)
         try await waitFor { if case .readyText = model.reader { return true }; return false }
         guard case .readyText(let id, let text, _) = model.reader else { Issue.record("expected text, got \(model.reader)"); return }
         #expect(id == 7)
         #expect(text.contains("body 7"))
+        #expect(model.readerIsTextFallback)
+    }
+
+    @Test("a failure reported for an earlier attempt at a message is ignored: reopening it, or Retry, is a new attempt")
+    func staleRenderingFailureIsIgnored() async throws {
+        let folder = try readerTestFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let model = await loadedModel(ScriptedTransport { try twoMessages($0) }, readerFolder: folder)
+        try await waitFor { if case .ready(let id, _, _) = model.reader { return id == 7 }; return false }
+        let first = model.readerAttempt
+
+        model.select(8)
+        try await waitFor { if case .ready(let id, _, _) = model.reader { return id == 8 }; return false }
+        model.select(7)
+        try await waitFor { if case .ready(let id, _, _) = model.reader { return id == 7 }; return false }
+        let second = model.readerAttempt
+        #expect(second != first, "opening the message again is a new attempt")
+
+        model.readerRenderingFailed(id: 7, attempt: first)      // the old update fails only now
+        guard case .ready(7, _, _) = model.reader else { Issue.record("a stale failure evicted the current reader: \(model.reader)"); return }
+        #expect(!model.readerIsTextFallback)
+
+        model.readerRenderingFailed(id: 7, attempt: second)
+        try await waitFor { if case .readyText = model.reader { return true }; return false }
+        #expect(model.readerIsTextFallback, "the failure of the current attempt still falls back")
+
+        model.retryReader()
+        try await waitFor { if case .ready = model.reader { return true }; return false }
+        #expect(model.readerAttempt != second, "Retry is a new attempt")
+        model.readerRenderingFailed(id: 7, attempt: second)      // an outstanding failure of the one before Retry
+        guard case .ready(7, _, _) = model.reader else { Issue.record("an old failure undid a successful Retry: \(model.reader)"); return }
+        #expect(!model.readerIsTextFallback)
+    }
+
+    @Test("a preparation cancelled because another message was picked doesn't leave its message in text fallback")
+    func cancelledPreparationLeavesNoFallback() async throws {
+        let folder = try readerTestFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let box = ModelBox()
+        let attempts = ReadCounter()
+        let files = MailModel.ReaderFiles(
+            // The first page of message 7 can't be made, and the person picks message 8 while that is being found out.
+            directory: { if attempts.next() == 1 { box.model?.select(8); return nil }; return folder },
+            url: { URL(string: "http://127.0.0.1/reader/\($0)") }, removeAll: {})
+        let model = await loadedModel(ScriptedTransport { try twoMessages($0) }, readerFiles: files)
+        box.model = model
+        try await waitFor { if case .ready(let id, _, _) = model.reader { return id == 8 }; return false }
+        #expect(!model.readerIsTextFallback)
+
+        model.select(7)
+        try await waitFor { if case .ready(let id, _, _) = model.reader { return id == 7 }; return false }
+        guard case .ready(7, _, _) = model.reader else { Issue.record("message 7 was stuck as \(model.reader)"); return }
+        #expect(!model.readerIsTextFallback, "a cancelled attempt set the fallback; only Retry could have undone it")
+    }
+
+    @Test("a preparation that does fall back (and isn't cancelled) still marks its message as text")
+    func completedFallbackStillMarks() async throws {
+        let model = await loadedModel(ScriptedTransport { try twoMessages($0) }, readerFolder: nil)
+        try await waitFor { if case .readyText = model.reader { return true }; return false }
         #expect(model.readerIsTextFallback)
     }
 
