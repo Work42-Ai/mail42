@@ -181,7 +181,14 @@ nonisolated struct MailBodyMessage: Equatable, Sendable {
     /// What `message read --text` printed: the text part, or the HTML part as text when that is all there is.
     var plainText: String {
         if let text, !text.isEmpty { return text }
-        return html.map(MailBodyHTMLText.plain(from:)) ?? ""
+        return html.map { MailBodyHTMLText.plain(from: $0) } ?? ""
+    }
+
+    /// What the Mac reader shows: the text part when there is one, else the HTML part as text with each safe link's address kept
+    /// (`Join meeting (https://…)`), so a verification, meeting or download link can still be opened or copied.
+    var readerText: String {
+        if let text, !text.isEmpty { return text }
+        return html.map { MailBodyHTMLText.plain(from: $0, links: true) } ?? ""
     }
 }
 
@@ -321,20 +328,34 @@ nonisolated enum MailBodyHTMLText {
     /// Elements whose contents are not text.
     private static let skippedElements: Set<String> = ["script", "style", "head", "title", "template"]
 
+    /// Conversion stops once this many bytes are written (the reader clips at `MailModel.maxReaderCharacters`; this is far past that).
+    static let maxOutputBytes = 1_000_000
+
     /// Not a renderer: drops tags and the contents of `<script>`/`<style>`/`<head>`, turns block-level tags and `<br>` into line
-    /// breaks, decodes entities, and collapses whitespace.
-    static func plain(from html: String) -> String {
+    /// breaks, decodes entities, and collapses whitespace. With `links`, a link whose address is http, https or mailto keeps it
+    /// after its text, as `text (address)` (`javascript:`, `data:` and every other scheme are dropped, text only).
+    static func plain(from html: String, links: Bool = false, maxOutput: Int = maxOutputBytes) -> String {
         let bytes = Array(html.utf8)
         let n = bytes.count
         var out = [UInt8]()
         out.reserveCapacity(n / 2)
         var preDepth = 0
         var i = 0
+        /// One entry per open `<a>`: its safe address (nil: none) and where its text starts in `out`.
+        var openLinks: [(target: String?, start: Int)] = []
 
-        while i < n {
+        /// Ends the open `<a>` (if any), adding its address after its text. At most one is ever open, so each byte of text is
+        /// looked at once for its link.
+        func closeLink() {
+            guard let open = openLinks.popLast(), let target = open.target else { return }
+            out.append(contentsOf: Array(linkSuffix(text: String(decoding: out[open.start...], as: UTF8.self), target: target).utf8))
+        }
+
+        while i < n, out.count < maxOutput {            // a hard bound on the work, whatever the markup
             if bytes[i] != 0x3C {
                 var j = i
-                while j < n, bytes[j] != 0x3C { j += 1 }
+                let end = min(n, i + (maxOutput - out.count))     // never write past the bound
+                while j < end, bytes[j] != 0x3C { j += 1 }
                 // Source line breaks are just whitespace in HTML, except inside <pre>.
                 if preDepth > 0 {
                     out.append(contentsOf: bytes[i..<j])
@@ -359,6 +380,7 @@ nonisolated enum MailBodyHTMLText {
                 let name = String(decoding: bytes[(i + 2)..<j], as: UTF8.self).lowercased()
                 i = MailBodyScanner.endOfTag(bytes, from: j) ?? n
                 if name == "pre", preDepth > 0 { preDepth -= 1 }
+                if links, name == "a" { closeLink() }
                 if blockTags.contains(name) { out.append(0x0A) } else if name == "td" || name == "th" { out.append(0x20) }
                 continue
             }
@@ -370,6 +392,11 @@ nonisolated enum MailBodyHTMLText {
                     continue
                 }
                 if tag.name == "pre" { preDepth += 1 }
+                if links, tag.name == "a" {
+                    closeLink()                         // anchors don't nest: a new one ends the open one, as in a browser
+                    let href: String? = tag.attributes.first { $0.name == "href" }?.value ?? nil
+                    openLinks.append((href.flatMap { safeLinkTarget($0) }, out.count))
+                }
                 if blockTags.contains(tag.name) { out.append(0x0A) } else if tag.name == "td" || tag.name == "th" { out.append(0x20) }
                 i = tag.end
                 continue
@@ -379,6 +406,38 @@ nonisolated enum MailBodyHTMLText {
             i += 1
         }
         return normalize(MailBodyEntities.decode(String(decoding: out, as: UTF8.self)))
+    }
+
+    /// The address of a link as it is shown, or nil when it is not one to show: only http, https and mailto, with no space or
+    /// control character in it. Checked the way a browser reads the scheme (entities decoded, whitespace ignored), so
+    /// `java&#x09;script:` is refused; the address returned is that decoded one, exactly what the browser would open.
+    static func safeLinkTarget(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let decoded = MailBodyEntities.decodeAttribute(trimmed)
+        guard !decoded.isEmpty, !decoded.unicodeScalars.contains(where: { $0.value <= 0x20 || $0.value == 0x7F }) else { return nil }
+        let lowered = decoded.lowercased()
+        guard lowered.hasPrefix("http://") || lowered.hasPrefix("https://") || lowered.hasPrefix("mailto:") else { return nil }
+        guard !lowered.hasSuffix("://"), lowered != "mailto:" else { return nil }
+        return decoded
+    }
+
+    /// ` (address)` to put after a link's text, or just the address when the link had no text (an image), or nothing when the
+    /// text already shows the address. `target` is the exact decoded address; it is escaped on the way out because the whole text
+    /// is entity-decoded once more at the end. Shown means a whole word of the text equal to the address, case-sensitively
+    /// (paths and query values are case-sensitive, and a longer address that merely starts with it is another address).
+    private static func linkSuffix(text: String, target: String) -> String {
+        let shown = MailBodyEntities.decode(text).trimmingCharacters(in: .whitespacesAndNewlines)
+        let escaped = target.replacingOccurrences(of: "&", with: "&amp;")
+        if shown.isEmpty { return escaped }
+        let bare = target.lowercased().hasPrefix("mailto:") ? String(target.dropFirst(7)) : target
+        if shown.split(whereSeparator: { $0.isWhitespace }).contains(where: { $0 == target || $0 == bare }) { return "" }
+        return " (\(escaped))"
+    }
+
+    /// `text` cut to `limit` characters with an ellipsis on its own line, or unchanged when it fits (a newsletter can be megabytes).
+    static func clipped(_ text: String, to limit: Int) -> String {
+        guard text.count > limit else { return text }
+        return String(text.prefix(limit)) + "\n\n\u{2026}"
     }
 
     /// Collapses runs of spaces, trims each line, and limits blank lines to one.

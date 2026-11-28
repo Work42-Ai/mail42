@@ -391,7 +391,11 @@ private struct MailBodyView: View {
         case .loading:
             ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
         case .ready(let id, let url, _):
+            // Only made while `MailReaderSurface.rendersWebView` is true (the Mac's default is `.readyText`).
             MailWebBody(model: model, services: services, id: id, url: url)
+        case .readyText(_, let text, let key):
+            // Keyed by the message: opening another one makes a new reader, so nothing of the last one can show under it.
+            MailTextBody(text: text).id(key)
         #if os(iOS)
         case .readyHTML(_, let html, let key):
             MailHTMLBody(html: html).id(key)
@@ -418,6 +422,28 @@ private struct MailBodyView: View {
 /// web-content process; `MailWidget.deactivate` tears it down.
 enum MailReaderSurface {
     static let cacheKey = "mail42-reader"
+
+    /// Whether the Mac shows a message in a web view (`BrowserSurface`, a WKWebView) or as plain text. The extension is a
+    /// sandboxed ExtensionKit process: opening the first message there crashed it (a missing Work42UI resource bundle, then
+    /// an XPC fault from the system's BoardServices while the web view started). Plain text needs no WebKit, so it is the
+    /// default until a web view is known to run in the extension; set this to true to bring the web reader back.
+    static let rendersWebView = false
+}
+
+/// A message as text, already read and cut by the model (`MailModel.prepareText`): its text part, or its HTML as text with the
+/// links' addresses kept (`Join meeting (https://…)`), selectable so they can be copied. No web view, no fetch.
+private struct MailTextBody: View {
+    let text: String
+
+    var body: some View {
+        ScrollView {
+            Text(verbatim: text)
+                .font(.system(size: DT.f12))
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(DT.s20)
+        }
+    }
 }
 
 private struct MailWebBody: View {

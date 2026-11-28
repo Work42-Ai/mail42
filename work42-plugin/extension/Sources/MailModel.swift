@@ -39,6 +39,8 @@ enum MailReaderState: Equatable {
     case loading(Int64)
     /// The sanitised HTML is on disk and reachable at `url`; `key` identifies this message's web view.
     case ready(id: Int64, url: URL, key: String)
+    /// The Mac's plain-text reader: the message as text, read in this process (no page, no server, no network).
+    case readyText(id: Int64, text: String, key: String)
     #if os(iOS)
     /// The iPad has no disk or loopback server of the Mac's to point a web view at: it is handed the page itself.
     case readyHTML(id: Int64, html: String, key: String)
@@ -59,9 +61,11 @@ private struct ReaderEntry {
     let theme: Int
     /// The themed page itself (the iPad shows it from memory).
     var html: String? = nil
+    /// The message as text (the Mac's plain-text reader), already cut to `MailModel.maxReaderCharacters`.
+    var text: String? = nil
     /// The paired Mac cut a very long body: the page is its first part only.
     var truncated = false
-    var unavailable: Bool { file == nil && html == nil }
+    var unavailable: Bool { file == nil && html == nil && text == nil }
 }
 
 @Observable
@@ -945,7 +949,7 @@ final class MailModel {
     }
 
     func retryReader() {
-        guard let id = selectedID else { return }
+        guard let id = expandedID ?? selectedID else { return }   // the message that failed is the expanded one
         evict(id)
         showReader(id: id)
     }
@@ -990,6 +994,8 @@ final class MailModel {
         attachments = entry.attachments
         if entry.unavailable {
             reader = .unavailable(id)
+        } else if let text = entry.text {
+            reader = .readyText(id: id, text: text, key: entry.key)
         } else if let url = entry.url {
             reader = .ready(id: id, url: url, key: entry.key)
         }
@@ -1018,6 +1024,7 @@ final class MailModel {
     #else
     /// Reads the message (HTML to a file, attachments alongside) off the main thread.
     private func prepare(id: Int64, priority: MailStore.Priority) async throws -> ReaderEntry {
+        if !MailReaderSurface.rendersWebView { return try await prepareText(id: id, priority: priority) }
         guard let directory = readerDirectory() else {
             throw MailFailure(code: "no_folder", message: "The Mail plugin couldn't prepare a folder to show the message from.")
         }
@@ -1043,7 +1050,31 @@ final class MailModel {
         }
         return ReaderEntry(file: file, url: url, key: "mail42:\(key)", attachments: listed, theme: stamp, truncated: result.isTruncated)
     }
+
+    /// Reads the message as text in this process: its text part, or its HTML as text with the links' addresses kept. Nothing is
+    /// written and nothing is fetched (the extension has no business on the network, and a page on the artifact server was
+    /// fetched over `http://127.0.0.1`, which App Transport Security refuses).
+    private func prepareText(id: Int64, priority: MailStore.Priority) async throws -> ReaderEntry {
+        let key = "\(id)-\(UUID().uuidString.prefix(8).lowercased())"
+        async let list = mailStore.json([MailAttachment].self, ["attachment", "list", String(id)], priority: priority)
+        let result = try await mailStore.json(
+            MailTextReadResult.self, ["message", "read", String(id), "--text", "--links"], priority: priority)
+        let listed = (try? await list) ?? []
+        let stamp = CanvasTheme.tokensCSS().hashValue
+        guard !result.bodyUnavailable, let text = result.text else {
+            return ReaderEntry(file: nil, url: nil, key: "mail42:\(key)", attachments: listed, theme: stamp)
+        }
+        let clipped = await Task.detached(priority: .userInitiated) {
+            MailBodyHTMLText.clipped(text, to: MailModel.maxReaderCharacters)
+        }.value
+        return ReaderEntry(
+            file: nil, url: nil, key: "mail42:\(key)", attachments: listed, theme: stamp, text: clipped,
+            truncated: clipped.utf8.count != text.utf8.count)
+    }
     #endif
+
+    /// A newsletter can be megabytes of text; a Text view that long stalls, so the Mac's text reader cuts a message here.
+    nonisolated static let maxReaderCharacters = 200_000
 
     /// What the reader says above a message the Mac cut (read through the paired Mac's tool, which stops at `MailTools.maxBodyCharacters`).
     static let truncatedNotice = "This message is long; showing the first part. Open in Mail for the rest."

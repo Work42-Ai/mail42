@@ -144,6 +144,17 @@ nonisolated struct MailReadResult: Codable, Equatable, Sendable {
     }
 }
 
+/// `mail42 message read <id> --text --links --json`: the message as text, read in this process (the Mac reader).
+nonisolated struct MailTextReadResult: Codable, Equatable, Sendable {
+    let text: String?
+    let bodyUnavailable: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case text
+        case bodyUnavailable = "body_unavailable"
+    }
+}
+
 /// `mail42 permissions --json` (the exit code carries granted / not granted; this is for the details).
 nonisolated struct MailPermissionsReport: Codable, Equatable, Sendable {
     let fullDiskAccess: String

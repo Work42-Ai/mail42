@@ -819,4 +819,124 @@ struct MailBodyHTMLTextTests {
         let text = plain("<div><span>The secret word is</span> <i>quokkabody</i>.</div>")
         #expect(text.contains("quokkabody"))
     }
+
+    @Test func clippedLeavesAShortTextAloneAndCutsALongOne() {
+        #expect(MailBodyHTMLText.clipped("hello", to: 5) == "hello")
+        #expect(MailBodyHTMLText.clipped("", to: 0) == "")
+        #expect(MailBodyHTMLText.clipped("hello world", to: 5) == "hello\n\n\u{2026}")
+        #expect(MailBodyHTMLText.clipped("e\u{0301}e\u{0301}e\u{0301}", to: 2) == "e\u{0301}e\u{0301}\n\n\u{2026}")   // counts characters, not scalars
+    }
+
+    // MARK: Links kept (the Mac reader)
+
+    private func linked(_ html: String) -> String { MailBodyHTMLText.plain(from: html, links: true) }
+
+    @Test func plainAloneStillDropsLinkAddresses() {
+        #expect(plain("<a href=\"https://x.test/a\">Join meeting</a>") == "Join meeting")
+    }
+
+    @Test func keepsTheAddressOfAHttpsLinkAfterItsText() {
+        #expect(linked("<p>Please <a href=\"https://x.test/verify?t=1&amp;u=2\">verify</a> now</p>")
+            == "Please verify (https://x.test/verify?t=1&u=2) now")
+        #expect(linked("<a href='HTTP://x.test'>Open</a>") == "Open (HTTP://x.test)")
+    }
+
+    @Test func keepsMailtoLinksAndDoesNotRepeatAnAddressTheTextAlreadyShows() {
+        #expect(linked("<a href=\"mailto:a@b.test\">Write to Ann</a>") == "Write to Ann (mailto:a@b.test)")
+        #expect(linked("<a href=\"mailto:a@b.test\">a@b.test</a>") == "a@b.test")
+        #expect(linked("<a href=\"https://x.test/\">https://x.test/</a>") == "https://x.test/")
+    }
+
+    @Test func aLinkWithNoTextShowsItsAddress() {
+        #expect(linked("<a href=\"https://x.test/dl\"><img src=\"i.png\"></a>") == "https://x.test/dl")
+    }
+
+    @Test func dropsUnsafeSchemesKeepingTheText() {
+        for href in ["javascript:alert(1)", "JavaScript:alert(1)", "java&#x09;script:alert(1)", " java\nscript:alert(1)",
+                     "data:text/html;base64,PHNjcmlwdD4=", "vbscript:x", "file:///etc/passwd", "ftp://x.test", "tel:123",
+                     "cid:logo", "/relative", "#top", "https://", "mailto:", "https://x.test/a b", ""] {
+            #expect(linked("<a href=\"\(href)\">Click</a>") == "Click", "\(href)")
+        }
+        #expect(linked("<a>No href</a>") == "No href")
+    }
+
+    @Test func safeLinkTargetAcceptsOnlyHttpHttpsMailto() {
+        #expect(MailBodyHTMLText.safeLinkTarget("https://x.test") == "https://x.test")
+        #expect(MailBodyHTMLText.safeLinkTarget("  https://x.test  ") == "https://x.test")
+        #expect(MailBodyHTMLText.safeLinkTarget("javascript:1") == nil)
+        #expect(MailBodyHTMLText.safeLinkTarget("&#106;avascript:1") == nil)
+        #expect(MailBodyHTMLText.safeLinkTarget("data:image/png;base64,AA") == nil)
+    }
+
+    @Test func linksSurviveNestingMalformedAnchorsAndPre() {
+        #expect(linked("<a href=\"https://one.test\">One</a> <a>Two</a> <a href=\"https://three.test\">Three</a>")
+            == "One (https://one.test) Two Three (https://three.test)")
+        #expect(linked("<a href=\"https://x.test\">never closed") == "never closed")
+        #expect(linked("</a>stray") == "stray")
+        #expect(linked("<a href=\"https://x.test\"><b>Bold</b> link</a>") == "Bold link (https://x.test)")
+    }
+
+    @Test func thousandsOfNestedAnchorsAroundALargeBodyAreConvertedInBoundedWork() {
+        let body = String(repeating: "word ", count: 200_000)                       // 1 MB
+        let html = String(repeating: "<a href=\"https://x.test\">", count: 50_000) + body + "</a>"
+        let text = linked(html)
+        #expect(text.utf8.count <= MailBodyHTMLText.maxOutputBytes + 100)
+        #expect(text.hasPrefix("https://x.test"))
+        // Anchors don't nest: the same link around a body is one link, its address once after the text.
+        let one = linked("<a href=\"https://x.test\">One<a href=\"https://x.test\">Two</a></a>")
+        #expect(one == "One (https://x.test)Two (https://x.test)")
+        #expect(MailBodyHTMLText.plain(from: String(repeating: "x", count: 100), maxOutput: 10).utf8.count <= 100)
+    }
+
+    @Test func aLinkIsDroppedOnlyWhenTheTextShowsItsExactAddress() {
+        #expect(linked("<a href=\"https://x.test/Token\">https://x.test/token</a>") == "https://x.test/token (https://x.test/Token)")
+        #expect(linked("<a href=\"https://x.test/abc\">https://x.test/abcdef</a>") == "https://x.test/abcdef (https://x.test/abc)")
+        #expect(linked("<a href=\"https://x.test/abc\">https://x.test/abc</a>") == "https://x.test/abc")
+        #expect(linked("<a href=\"mailto:a@b.test\">A@b.test</a>") == "A@b.test (mailto:a@b.test)")
+    }
+
+    @Test func theShownAddressIsTheExactDecodedOne() {
+        #expect(linked("<a href=\"https://x.test/&#65\">Open</a>") == "Open (https://x.test/A)")
+        #expect(linked("<a href=\"https://x.test/&#x41;&#0000000065\">Open</a>") == "Open (https://x.test/AA)")
+        #expect(linked("<a href=\"https://x.test/?a=1&amp;b=2&amp;amp;c\">Open</a>") == "Open (https://x.test/?a=1&b=2&amp;c)")
+        #expect(linked("<a href=\"https://x.test/&#99999999999\">Open</a>") == "Open (https://x.test/\u{FFFD})")
+        #expect(MailBodyHTMLText.safeLinkTarget("https://x.test/&#65") == "https://x.test/A")
+    }
+
+    // MARK: What the reader shows
+
+    private func message(text: String?, html: String?) -> MailBodyMessage {
+        MailBodyMessage(headers: [:], text: text, html: html, parts: [], isPartial: false)
+    }
+
+    @Test func theReaderPrefersTheTextPart() {
+        let both = message(text: "Plain words", html: "<p>Html <a href=\"https://x.test\">words</a></p>")
+        #expect(both.readerText == "Plain words")
+    }
+
+    @Test func theReaderFallsBackToHtmlWithLinksWhenThereIsNoUsableTextPart() {
+        let html = "<p>Hi <a href=\"https://x.test/join\">Join meeting</a></p>"
+        #expect(message(text: nil, html: html).readerText == "Hi Join meeting (https://x.test/join)")
+        #expect(message(text: "", html: html).readerText == "Hi Join meeting (https://x.test/join)")
+        #expect(message(text: nil, html: nil).readerText == "")
+        #expect(message(text: nil, html: html).plainText == "Hi Join meeting")   // the tool's text is unchanged
+    }
+
+    @Test func aParsedMultipartMessageGivesItsTextPartAndAParsedHtmlOnlyMessageItsLinks() {
+        let alternative = "From: a@b.test\r\nContent-Type: multipart/alternative; boundary=\"B\"\r\n\r\n"
+            + "--B\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nPlain version\r\n"
+            + "--B\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p><a href=\"https://x.test\">Html</a></p>\r\n--B--\r\n"
+        #expect(MailBodyParser.parse(rfc822: Data(alternative.utf8), isPartial: false).readerText
+            .trimmingCharacters(in: .whitespacesAndNewlines) == "Plain version")
+        let htmlOnly = "From: a@b.test\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p><a href=\"https://x.test\">Html</a></p>\r\n"
+        #expect(MailBodyParser.parse(rfc822: Data(htmlOnly.utf8), isPartial: false).readerText == "Html (https://x.test)")
+    }
+
+    @Test func aLongReaderTextIsClippedAtTwoHundredThousandCharacters() {
+        #expect(MailModel.maxReaderCharacters == 200_000)
+        let long = String(repeating: "x", count: MailModel.maxReaderCharacters + 5)
+        let clipped = MailBodyHTMLText.clipped(long, to: MailModel.maxReaderCharacters)
+        #expect(clipped.count == MailModel.maxReaderCharacters + 3)
+        #expect(clipped.hasSuffix("\n\n\u{2026}"))
+    }
 }
