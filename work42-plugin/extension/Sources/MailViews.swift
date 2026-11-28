@@ -171,16 +171,6 @@ private struct MailSplit: View {
                     .background(DT.chipFill)
                     .transition(.opacity)
             }
-            #if os(macOS)
-            // The search and the message actions, in the tile (see MailHeaderTitle for why not in Work42's header).
-            // The search column ends at the list's width, so the header's divider continues the one under it.
-            MailHeader(model: model)
-                .padding(.leading, mailHeaderInset)
-                .padding(.trailing, DT.s12)
-                .frame(height: 40)
-                .clipped()
-            Divider().opacity(0.5)
-            #endif
             HStack(spacing: 0) {
                 MailListPane(model: model)
                     .frame(width: mailListWidth)

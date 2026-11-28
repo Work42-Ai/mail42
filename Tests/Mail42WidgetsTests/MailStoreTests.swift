@@ -370,6 +370,32 @@ private nonisolated func modelMail(
     }
 }
 
+/// What the Mac answers a read: the page written to `--out` (as the HTML reader asks), or the text (as the fallback asks).
+private nonisolated func pageOrText(_ arguments: [String]) throws -> MailCLIResult {
+    let id = arguments[2]
+    if let flag = arguments.firstIndex(of: "--out"), arguments.indices.contains(flag + 1) {
+        let out = arguments[flag + 1]
+        try Data("<html><body>page \(id)</body></html>".utf8).write(to: URL(fileURLWithPath: out))
+        return answer(#"{"path":"\#(out)","body_unavailable":false}"#)
+    }
+    return answer(#"{"text":"body \#(id)","body_unavailable":false,"truncated":false}"#)
+}
+
+private nonisolated func pagesMail(_ arguments: [String]) throws -> MailCLIResult {
+    try modelMail(arguments, read: { try pageOrText(arguments) })
+}
+
+private func readerTestFolder() throws -> URL {
+    let folder = URL(fileURLWithPath: "/tmp/mail42-model-test-\(UUID().uuidString.prefix(8))", isDirectory: true)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    return folder
+}
+
+@MainActor
+private func waitFor(_ done: () -> Bool) async throws {
+    for _ in 0..<400 where !done() { try await Task.sleep(for: .milliseconds(10)) }
+}
+
 private struct ModelComposer: WidgetComposerService {
     nonisolated func insert(text: String) async throws {}
     nonisolated func attach(sourceLabel: String, excerpt: String, body: String) async throws {}
@@ -419,9 +445,9 @@ private struct ModelPill: WidgetPillService {
 @MainActor
 private func loadedModel(
     _ transport: ScriptedTransport, shell: RecordingShell = RecordingShell(), platform: RecordingPlatform = RecordingPlatform(),
-    readerFolder: URL? = nil
+    readerFolder: URL? = nil, readerFiles: MailModel.ReaderFiles? = nil
 ) async -> MailModel {
-    let files = MailModel.ReaderFiles(
+    let files = readerFiles ?? MailModel.ReaderFiles(
         directory: { readerFolder }, url: { name in readerFolder.map { _ in URL(string: "http://127.0.0.1/reader/\(name)")! } },
         removeAll: {})
     let model = MailModel(makeTransport: { _ in transport }, readerFiles: files)
@@ -484,22 +510,21 @@ struct MailModelOutcomeTests {
     @Test("a message the Mac cut is flagged for the reader's notice, with an Open in Mail action for it; a whole one is not")
     func truncatedReader() async throws {
         #expect(MailModel.truncatedNotice == "This message is long; showing the first part. Open in Mail for the rest.")
-        let folder = URL(fileURLWithPath: "/tmp/mail42-model-test-\(UUID().uuidString.prefix(8))", isDirectory: true)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: folder) }
+        // No reader folder: the HTML can't be prepared, so the message is read as text (the fallback), and cut here.
         for cut in [true, false] {
             // The Mac reader reads the text in this process and cuts it itself, at `maxReaderCharacters`.
             let body = String(repeating: "a", count: cut ? MailModel.maxReaderCharacters + 1 : 20)
             let transport = ScriptedTransport {
                 try modelMail($0, read: { answer(#"{"text":"\#(body)","body_unavailable":false,"truncated":false}"#) })
             }
-            let model = await loadedModel(transport, readerFolder: folder)
+            let model = await loadedModel(transport)
             for _ in 0..<400 {
                 if case .readyText = model.reader { break }
                 try await Task.sleep(for: .milliseconds(10))
             }
             guard case .readyText(_, let shown, _) = model.reader else { Issue.record("the reader never became ready: \(model.reader)"); continue }
             #expect(shown.hasSuffix("\u{2026}") == cut)
+            #expect(model.readerIsTextFallback, "text is only ever the fallback on the Mac")
             #expect(transport.calls.contains(["message", "read", "7", "--text", "--links", "--json"]))
             #expect(model.readerTruncated == cut)
             await model.openExpandedInMail()
@@ -509,8 +534,7 @@ struct MailModelOutcomeTests {
 
     @Test("Try again reloads the expanded message that failed, not the selected one")
     func retryReloadsTheExpandedMessage() async throws {
-        let folder = URL(fileURLWithPath: "/tmp/mail42-model-test-\(UUID().uuidString.prefix(8))", isDirectory: true)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let folder = try readerTestFolder()
         defer { try? FileManager.default.removeItem(at: folder) }
         let second = modelEnvelope.replacingOccurrences(of: "\"id\":7,", with: "\"id\":8,")
         let readsOfSecond = ReadCounter()
@@ -518,29 +542,121 @@ struct MailModelOutcomeTests {
             if arguments.count > 2, arguments[0] == "message", arguments[1] == "thread" { return answer("[\(modelEnvelope),\(second)]") }
             if arguments.count > 2, arguments[0] == "message", arguments[1] == "read" {
                 if arguments[2] == "8", readsOfSecond.next() == 1 { throw MailFailure(code: "not_found", message: "first read fails") }
-                return answer(#"{"text":"body \#(arguments[2])","body_unavailable":false,"truncated":false}"#)
+                return try pageOrText(arguments)
             }
             return try modelMail(arguments)
         }
         let model = await loadedModel(transport, readerFolder: folder)
-        func wait(_ done: () -> Bool) async throws {
-            for _ in 0..<400 where !done() { try await Task.sleep(for: .milliseconds(10)) }
-        }
-        try await wait { if case .readyText(let id, _, _) = model.reader { return id == 7 && model.thread.count == 2 }; return false }
+        try await waitFor { if case .ready(let id, _, _) = model.reader { return id == 7 && model.thread.count == 2 }; return false }
         model.expand(8)
-        try await wait { if case .failed(let id, _) = model.reader { return id == 8 }; return false }
+        try await waitFor { if case .failed(let id, _) = model.reader { return id == 8 }; return false }
         guard case .failed(let failedID, _) = model.reader else { Issue.record("expected a failure, got \(model.reader)"); return }
         #expect(failedID == 8)
         #expect(model.selectedID == 7)
         model.retryReader()
-        try await wait { if case .readyText(let id, _, _) = model.reader { return id == 8 }; return false }
-        guard case .readyText(let id, let text, _) = model.reader else { Issue.record("expected the reader, got \(model.reader)"); return }
+        try await waitFor { if case .ready(let id, _, _) = model.reader { return id == 8 }; return false }
+        guard case .ready(let id, _, _) = model.reader else { Issue.record("expected the reader, got \(model.reader)"); return }
         #expect(id == 8)
-        #expect(text.contains("body 8"))
         #expect(model.expandedID == 8)
         let reads = transport.calls.filter { $0.starts(with: ["message", "read"]) }.map { $0[2] }
         #expect(reads.filter { $0 == "8" }.count == 2, "\(reads)")
         #expect(reads.filter { $0 == "7" }.count == 1, "the selected message was read again: \(reads)")
+    }
+
+    @Test("a message is shown as HTML first: its page is written and loaded, and nothing is read as text")
+    func htmlIsPrimary() async throws {
+        let folder = try readerTestFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let transport = ScriptedTransport { try pagesMail($0) }
+        let model = await loadedModel(transport, readerFolder: folder)
+        try await waitFor { if case .ready = model.reader { return true }; return false }
+        guard case .ready(let id, let url, _) = model.reader else { Issue.record("expected the web reader, got \(model.reader)"); return }
+        #expect(id == 7)
+        #expect(url.path.hasPrefix("/reader/m7-"))
+        #expect(!model.readerIsTextFallback)
+        #expect(!transport.calls.contains { $0.contains("--text") }, "nothing was read as text: \(transport.calls)")
+        let written = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+        #expect(written.count == 1)
+        let page = try String(contentsOf: folder.appendingPathComponent(written[0]), encoding: .utf8)
+        #expect(page.contains("page 7"), "the page is the message's HTML, themed")
+    }
+
+    @Test("when a message's HTML can't be prepared only that message falls back to text; the next one is HTML again")
+    func fallbackIsPerMessage() async throws {
+        let folder = try readerTestFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let second = modelEnvelope.replacingOccurrences(of: "\"id\":7,", with: "\"id\":8,")
+        let transport = ScriptedTransport { arguments in
+            if arguments.count > 2, arguments[0] == "message", arguments[1] == "thread" { return answer("[\(modelEnvelope),\(second)]") }
+            return try modelMail(arguments, read: { try pageOrText(arguments) })
+        }
+        // The folder can't be made for the first message only (the first read of a page).
+        let attempts = ReadCounter()
+        let files = MailModel.ReaderFiles(
+            directory: { attempts.next() == 1 ? nil : folder },
+            url: { URL(string: "http://127.0.0.1/reader/\($0)") }, removeAll: {})
+        let model = await loadedModel(transport, readerFiles: files)
+        try await waitFor { if case .readyText(let id, _, _) = model.reader { return id == 7 && model.thread.count == 2 }; return false }
+        #expect(model.readerIsTextFallback)
+        guard case .readyText(_, let text, _) = model.reader else { return }
+        #expect(text.contains("body 7"))
+
+        model.expand(8)
+        try await waitFor { if case .ready(let id, _, _) = model.reader { return id == 8 }; return false }
+        #expect(!model.readerIsTextFallback, "one message's fallback doesn't turn the web reader off for the others")
+
+        model.expand(7)
+        try await waitFor { if case .readyText(let id, _, _) = model.reader { return id == 7 }; return false }
+        #expect(model.readerIsTextFallback, "the message that fell back stays as text until Retry")
+    }
+
+    @Test("Retry on a fallback message tries its HTML again, and shows it if it works now")
+    func retryTriesHTMLAgain() async throws {
+        let folder = try readerTestFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let transport = ScriptedTransport { try pagesMail($0) }
+        let attempts = ReadCounter()
+        let files = MailModel.ReaderFiles(
+            directory: { attempts.next() == 1 ? nil : folder },
+            url: { URL(string: "http://127.0.0.1/reader/\($0)") }, removeAll: {})
+        let model = await loadedModel(transport, readerFiles: files)
+        try await waitFor { if case .readyText = model.reader { return true }; return false }
+        #expect(model.readerIsTextFallback)
+        model.retryReader()
+        try await waitFor { if case .ready = model.reader { return true }; return false }
+        guard case .ready(let id, _, _) = model.reader else { Issue.record("expected the web reader, got \(model.reader)"); return }
+        #expect(id == 7)
+        #expect(!model.readerIsTextFallback)
+    }
+
+    @Test("a web view that fails to show the page switches that message to text; a stale report for another message is ignored")
+    func renderingFailureFallsBack() async throws {
+        let folder = try readerTestFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let transport = ScriptedTransport { try pagesMail($0) }
+        let model = await loadedModel(transport, readerFolder: folder)
+        try await waitFor { if case .ready = model.reader { return true }; return false }
+        model.readerRenderingFailed(id: 99)
+        guard case .ready = model.reader else { Issue.record("a report about another message changed the reader: \(model.reader)"); return }
+        model.readerRenderingFailed(id: 7)
+        try await waitFor { if case .readyText = model.reader { return true }; return false }
+        guard case .readyText(let id, let text, _) = model.reader else { Issue.record("expected text, got \(model.reader)"); return }
+        #expect(id == 7)
+        #expect(text.contains("body 7"))
+        #expect(model.readerIsTextFallback)
+    }
+
+    @Test("no Full Disk Access is not a reason to fall back: it is shown as such, and nothing is read as text")
+    func accessDeniedDoesNotFallBack() async throws {
+        let folder = try readerTestFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let transport = ScriptedTransport {
+            try modelMail($0, read: { throw MailFailure(code: "fda_denied", message: "no access") })
+        }
+        let model = await loadedModel(transport, readerFolder: folder)
+        try await waitFor { if case .needsAccess = model.reader { return true }; return false }
+        #expect(!model.readerIsTextFallback)
+        #expect(!transport.calls.contains { $0.contains("--text") })
     }
 
     @Test("Quick Look opens the saved copy in its default app through the platform service, and starts no command")

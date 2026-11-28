@@ -14,26 +14,7 @@ let mailListWidth: CGFloat = 340
 /// How much further in the header's content starts than the tile body's (Work42 draws the header with its own inset).
 let mailHeaderInset: CGFloat = 12
 
-/// What Work42 draws in the widget header's own strip on the Mac: the view's name and its unread count. The search and the
-/// actions are NOT here: the header of an out-of-process widget is a second scene the host builds before the widget is
-/// activated, and it can stay empty (ExtensionHostedWidget.customHeaderView), so on the Mac `MailSplit` draws `MailHeader`
-/// inside the tile, where the list and the reader already render.
-struct MailHeaderTitle: View {
-    let model: MailModel
-
-    var body: some View {
-        HStack(spacing: DT.s8) {
-            Text(model.title).font(.system(size: DT.f12, weight: .semibold))
-            if model.unreadInView > 0 {
-                Text("\(model.unreadInView.formatted()) unread").font(.system(size: DT.f11)).foregroundStyle(.secondary)
-            }
-            Spacer(minLength: 0)
-        }
-        .lineLimit(1)
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-}
-
+/// The widget header's content (`MailWidget.makeHeaderView`): the search left of the list's divider, the message actions right of it.
 struct MailHeader: View {
     let model: MailModel
 
