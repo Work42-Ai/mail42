@@ -328,10 +328,13 @@ nonisolated enum MailBodyHTMLText {
     /// Elements whose contents are not text.
     private static let skippedElements: Set<String> = ["script", "style", "head", "title", "template"]
 
+    /// Conversion stops once this many bytes are written (the reader clips at `MailModel.maxReaderCharacters`; this is far past that).
+    static let maxOutputBytes = 1_000_000
+
     /// Not a renderer: drops tags and the contents of `<script>`/`<style>`/`<head>`, turns block-level tags and `<br>` into line
     /// breaks, decodes entities, and collapses whitespace. With `links`, a link whose address is http, https or mailto keeps it
     /// after its text, as `text (address)` (`javascript:`, `data:` and every other scheme are dropped, text only).
-    static func plain(from html: String, links: Bool = false) -> String {
+    static func plain(from html: String, links: Bool = false, maxOutput: Int = maxOutputBytes) -> String {
         let bytes = Array(html.utf8)
         let n = bytes.count
         var out = [UInt8]()
@@ -341,10 +344,18 @@ nonisolated enum MailBodyHTMLText {
         /// One entry per open `<a>`: its safe address (nil: none) and where its text starts in `out`.
         var openLinks: [(target: String?, start: Int)] = []
 
-        while i < n {
+        /// Ends the open `<a>` (if any), adding its address after its text. At most one is ever open, so each byte of text is
+        /// looked at once for its link.
+        func closeLink() {
+            guard let open = openLinks.popLast(), let target = open.target else { return }
+            out.append(contentsOf: Array(linkSuffix(text: String(decoding: out[open.start...], as: UTF8.self), target: target).utf8))
+        }
+
+        while i < n, out.count < maxOutput {            // a hard bound on the work, whatever the markup
             if bytes[i] != 0x3C {
                 var j = i
-                while j < n, bytes[j] != 0x3C { j += 1 }
+                let end = min(n, i + (maxOutput - out.count))     // never write past the bound
+                while j < end, bytes[j] != 0x3C { j += 1 }
                 // Source line breaks are just whitespace in HTML, except inside <pre>.
                 if preDepth > 0 {
                     out.append(contentsOf: bytes[i..<j])
@@ -369,9 +380,7 @@ nonisolated enum MailBodyHTMLText {
                 let name = String(decoding: bytes[(i + 2)..<j], as: UTF8.self).lowercased()
                 i = MailBodyScanner.endOfTag(bytes, from: j) ?? n
                 if name == "pre", preDepth > 0 { preDepth -= 1 }
-                if links, name == "a", let open = openLinks.popLast(), let target = open.target {
-                    out.append(contentsOf: Array(linkSuffix(text: String(decoding: out[open.start...], as: UTF8.self), target: target).utf8))
-                }
+                if links, name == "a" { closeLink() }
                 if blockTags.contains(name) { out.append(0x0A) } else if name == "td" || name == "th" { out.append(0x20) }
                 continue
             }
@@ -384,6 +393,7 @@ nonisolated enum MailBodyHTMLText {
                 }
                 if tag.name == "pre" { preDepth += 1 }
                 if links, tag.name == "a" {
+                    closeLink()                         // anchors don't nest: a new one ends the open one, as in a browser
                     let href: String? = tag.attributes.first { $0.name == "href" }?.value ?? nil
                     openLinks.append((href.flatMap { safeLinkTarget($0) }, out.count))
                 }
@@ -400,7 +410,7 @@ nonisolated enum MailBodyHTMLText {
 
     /// The address of a link as it is shown, or nil when it is not one to show: only http, https and mailto, with no space or
     /// control character in it. Checked the way a browser reads the scheme (entities decoded, whitespace ignored), so
-    /// `java&#x09;script:` is refused; the text kept is the raw attribute, decoded once with the rest of the text.
+    /// `java&#x09;script:` is refused; the address returned is that decoded one, exactly what the browser would open.
     static func safeLinkTarget(_ raw: String) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         let decoded = MailBodyEntities.decodeAttribute(trimmed)
@@ -408,19 +418,20 @@ nonisolated enum MailBodyHTMLText {
         let lowered = decoded.lowercased()
         guard lowered.hasPrefix("http://") || lowered.hasPrefix("https://") || lowered.hasPrefix("mailto:") else { return nil }
         guard !lowered.hasSuffix("://"), lowered != "mailto:" else { return nil }
-        return trimmed
+        return decoded
     }
 
     /// ` (address)` to put after a link's text, or just the address when the link had no text (an image), or nothing when the
-    /// text already shows the address.
+    /// text already shows the address. `target` is the exact decoded address; it is escaped on the way out because the whole text
+    /// is entity-decoded once more at the end. Shown means a whole word of the text equal to the address, case-sensitively
+    /// (paths and query values are case-sensitive, and a longer address that merely starts with it is another address).
     private static func linkSuffix(text: String, target: String) -> String {
         let shown = MailBodyEntities.decode(text).trimmingCharacters(in: .whitespacesAndNewlines)
-        if shown.isEmpty { return target }
-        let address = MailBodyEntities.decodeAttribute(target)
-        let bare = address.lowercased().hasPrefix("mailto:") ? String(address.dropFirst(7)) : address
-        let lowerShown = shown.lowercased()
-        if lowerShown.contains(address.lowercased()) || lowerShown.contains(bare.lowercased()) { return "" }
-        return " (\(target))"
+        let escaped = target.replacingOccurrences(of: "&", with: "&amp;")
+        if shown.isEmpty { return escaped }
+        let bare = target.lowercased().hasPrefix("mailto:") ? String(target.dropFirst(7)) : target
+        if shown.split(whereSeparator: { $0.isWhitespace }).contains(where: { $0 == target || $0 == bare }) { return "" }
+        return " (\(escaped))"
     }
 
     /// `text` cut to `limit` characters with an ellipsis on its own line, or unchanged when it fits (a newsletter can be megabytes).

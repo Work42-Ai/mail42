@@ -876,6 +876,33 @@ struct MailBodyHTMLTextTests {
         #expect(linked("<a href=\"https://x.test\"><b>Bold</b> link</a>") == "Bold link (https://x.test)")
     }
 
+    @Test func thousandsOfNestedAnchorsAroundALargeBodyAreConvertedInBoundedWork() {
+        let body = String(repeating: "word ", count: 200_000)                       // 1 MB
+        let html = String(repeating: "<a href=\"https://x.test\">", count: 50_000) + body + "</a>"
+        let text = linked(html)
+        #expect(text.utf8.count <= MailBodyHTMLText.maxOutputBytes + 100)
+        #expect(text.hasPrefix("https://x.test"))
+        // Anchors don't nest: the same link around a body is one link, its address once after the text.
+        let one = linked("<a href=\"https://x.test\">One<a href=\"https://x.test\">Two</a></a>")
+        #expect(one == "One (https://x.test)Two (https://x.test)")
+        #expect(MailBodyHTMLText.plain(from: String(repeating: "x", count: 100), maxOutput: 10).utf8.count <= 100)
+    }
+
+    @Test func aLinkIsDroppedOnlyWhenTheTextShowsItsExactAddress() {
+        #expect(linked("<a href=\"https://x.test/Token\">https://x.test/token</a>") == "https://x.test/token (https://x.test/Token)")
+        #expect(linked("<a href=\"https://x.test/abc\">https://x.test/abcdef</a>") == "https://x.test/abcdef (https://x.test/abc)")
+        #expect(linked("<a href=\"https://x.test/abc\">https://x.test/abc</a>") == "https://x.test/abc")
+        #expect(linked("<a href=\"mailto:a@b.test\">A@b.test</a>") == "A@b.test (mailto:a@b.test)")
+    }
+
+    @Test func theShownAddressIsTheExactDecodedOne() {
+        #expect(linked("<a href=\"https://x.test/&#65\">Open</a>") == "Open (https://x.test/A)")
+        #expect(linked("<a href=\"https://x.test/&#x41;&#0000000065\">Open</a>") == "Open (https://x.test/AA)")
+        #expect(linked("<a href=\"https://x.test/?a=1&amp;b=2&amp;amp;c\">Open</a>") == "Open (https://x.test/?a=1&b=2&amp;c)")
+        #expect(linked("<a href=\"https://x.test/&#99999999999\">Open</a>") == "Open (https://x.test/\u{FFFD})")
+        #expect(MailBodyHTMLText.safeLinkTarget("https://x.test/&#65") == "https://x.test/A")
+    }
+
     // MARK: What the reader shows
 
     private func message(text: String?, html: String?) -> MailBodyMessage {

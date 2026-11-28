@@ -332,6 +332,12 @@ nonisolated final class ScriptedTransport: MailTransport, @unchecked Sendable {
     func close() {}
 }
 
+private nonisolated final class ReadCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    func next() -> Int { lock.withLock { count += 1; return count } }
+}
+
 private nonisolated func answer(_ json: String) -> MailCLIResult { MailCLIResult(status: 0, stdout: Data(json.utf8), stderr: "") }
 
 private nonisolated let modelEnvelope = """
@@ -499,6 +505,42 @@ struct MailModelOutcomeTests {
             await model.openExpandedInMail()
             #expect(transport.calls.contains(["open", "7", "--json"]))
         }
+    }
+
+    @Test("Try again reloads the expanded message that failed, not the selected one")
+    func retryReloadsTheExpandedMessage() async throws {
+        let folder = URL(fileURLWithPath: "/tmp/mail42-model-test-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let second = modelEnvelope.replacingOccurrences(of: "\"id\":7,", with: "\"id\":8,")
+        let readsOfSecond = ReadCounter()
+        let transport = ScriptedTransport { arguments in
+            if arguments.count > 2, arguments[0] == "message", arguments[1] == "thread" { return answer("[\(modelEnvelope),\(second)]") }
+            if arguments.count > 2, arguments[0] == "message", arguments[1] == "read" {
+                if arguments[2] == "8", readsOfSecond.next() == 1 { throw MailFailure(code: "not_found", message: "first read fails") }
+                return answer(#"{"text":"body \#(arguments[2])","body_unavailable":false,"truncated":false}"#)
+            }
+            return try modelMail(arguments)
+        }
+        let model = await loadedModel(transport, readerFolder: folder)
+        func wait(_ done: () -> Bool) async throws {
+            for _ in 0..<400 where !done() { try await Task.sleep(for: .milliseconds(10)) }
+        }
+        try await wait { if case .readyText(let id, _, _) = model.reader { return id == 7 && model.thread.count == 2 }; return false }
+        model.expand(8)
+        try await wait { if case .failed(let id, _) = model.reader { return id == 8 }; return false }
+        guard case .failed(let failedID, _) = model.reader else { Issue.record("expected a failure, got \(model.reader)"); return }
+        #expect(failedID == 8)
+        #expect(model.selectedID == 7)
+        model.retryReader()
+        try await wait { if case .readyText(let id, _, _) = model.reader { return id == 8 }; return false }
+        guard case .readyText(let id, let text, _) = model.reader else { Issue.record("expected the reader, got \(model.reader)"); return }
+        #expect(id == 8)
+        #expect(text.contains("body 8"))
+        #expect(model.expandedID == 8)
+        let reads = transport.calls.filter { $0.starts(with: ["message", "read"]) }.map { $0[2] }
+        #expect(reads.filter { $0 == "8" }.count == 2, "\(reads)")
+        #expect(reads.filter { $0 == "7" }.count == 1, "the selected message was read again: \(reads)")
     }
 
     @Test("Quick Look opens the saved copy in its default app through the platform service, and starts no command")

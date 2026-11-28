@@ -949,7 +949,7 @@ final class MailModel {
     }
 
     func retryReader() {
-        guard let id = selectedID else { return }
+        guard let id = expandedID ?? selectedID else { return }   // the message that failed is the expanded one
         evict(id)
         showReader(id: id)
     }
