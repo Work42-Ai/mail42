@@ -39,7 +39,8 @@ enum MailReaderState: Equatable {
     case loading(Int64)
     /// The sanitised HTML is on disk and reachable at `url`; `key` identifies this message's web view.
     case ready(id: Int64, url: URL, key: String)
-    /// The Mac's plain-text reader: the message as text, read in this process (no page, no server, no network).
+    /// The Mac's per-message fallback: the message as text, read in this process (no page, no server, no network), shown when
+    /// its HTML couldn't be prepared or shown (`MailModel.readerIsTextFallback`).
     case readyText(id: Int64, text: String, key: String)
     #if os(iOS)
     /// The iPad has no disk or loopback server of the Mac's to point a web view at: it is handed the page itself.
@@ -220,6 +221,9 @@ final class MailModel {
     /// Messages already written for the reader, oldest first (a small LRU: files and web views are disposable).
     private var readerCache: [Int64: ReaderEntry] = [:]
     private var readerOrder: [Int64] = []
+    /// Messages shown as text because their HTML couldn't be prepared or shown (Mac). Per message: one bad page never turns the
+    /// web reader off for the others. Retry takes a message out of it.
+    private var textFallback: Set<Int64> = []
 
     // MARK: - Lifecycle
 
@@ -950,6 +954,21 @@ final class MailModel {
 
     func retryReader() {
         guard let id = expandedID ?? selectedID else { return }   // the message that failed is the expanded one
+        textFallback.remove(id)                                    // Retry tries the HTML again
+        evict(id)
+        showReader(id: id)
+    }
+
+    /// The message shows as text because its HTML couldn't be prepared or shown (the Mac only; the reader says so, with Retry).
+    var readerIsTextFallback: Bool {
+        guard case .readyText(let id, _, _) = reader else { return false }
+        return textFallback.contains(id)
+    }
+
+    /// The reader's web view couldn't show message `id`'s page: that message (only) is read as text from now on, until Retry.
+    func readerRenderingFailed(id: Int64) {
+        guard case .ready(let current, _, _) = reader, current == id else { return }
+        textFallback.insert(id)
         evict(id)
         showReader(id: id)
     }
@@ -1024,7 +1043,22 @@ final class MailModel {
     #else
     /// Reads the message (HTML to a file, attachments alongside) off the main thread.
     private func prepare(id: Int64, priority: MailStore.Priority) async throws -> ReaderEntry {
-        if !MailReaderSurface.rendersWebView { return try await prepareText(id: id, priority: priority) }
+        if textFallback.contains(id) { return try await prepareText(id: id, priority: priority) }
+        do {
+            return try await prepareHTML(id: id, priority: priority)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let failure as MailFailure where failure.code == "fda_denied" || failure.code == "not_found" {
+            throw failure                                           // the text would fail the same way
+        } catch {
+            // The page couldn't be made (no folder, no server, a write that failed): this message only is read as text.
+            textFallback.insert(id)
+            return try await prepareText(id: id, priority: priority)
+        }
+    }
+
+    /// The message as a themed page on disk, for the reader's web view.
+    private func prepareHTML(id: Int64, priority: MailStore.Priority) async throws -> ReaderEntry {
         guard let directory = readerDirectory() else {
             throw MailFailure(code: "no_folder", message: "The Mail plugin couldn't prepare a folder to show the message from.")
         }
@@ -1041,10 +1075,14 @@ final class MailModel {
             return ReaderEntry(file: nil, url: nil, key: "mail42:\(key)", attachments: listed, theme: stamp)
         }
         // Put the message in Work42's theme (see MailBodyTheme), off the main thread: a newsletter can be megabytes.
-        await Task.detached(priority: .userInitiated) {
-            guard let html = try? String(contentsOf: file, encoding: .utf8) else { return }
-            try? MailBodyTheme.wrap(html, tokens: tokens).write(to: file, atomically: true, encoding: .utf8)
+        let themed = await Task.detached(priority: .userInitiated) { () -> Bool in
+            guard let html = try? String(contentsOf: file, encoding: .utf8) else { return false }
+            return (try? MailBodyTheme.wrap(html, tokens: tokens).write(to: file, atomically: true, encoding: .utf8)) != nil
         }.value
+        guard themed else {
+            try? FileManager.default.removeItem(at: file)
+            throw MailFailure(code: "page_failed", message: "The Mail plugin couldn't prepare the message's page.")
+        }
         guard let url = readerURL(fileName: file.lastPathComponent) else {
             throw MailFailure(code: "no_server", message: "Work42's local artifact server isn't answering yet.")
         }
@@ -1165,6 +1203,7 @@ final class MailModel {
 
     private func dropReaderCache() {
         for id in Array(readerCache.keys) { evict(id) }
+        textFallback.removeAll()                                    // every page is written again, so HTML gets another try
         #if os(macOS)
         readerFiles.removeAll()
         #endif

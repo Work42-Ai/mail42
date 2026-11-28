@@ -391,11 +391,15 @@ private struct MailBodyView: View {
         case .loading:
             ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
         case .ready(let id, let url, _):
-            // Only made while `MailReaderSurface.rendersWebView` is true (the Mac's default is `.readyText`).
             MailWebBody(model: model, services: services, id: id, url: url)
         case .readyText(_, let text, let key):
+            // The Mac shows text only when this message's HTML couldn't be prepared or shown: say so, with Retry.
             // Keyed by the message: opening another one makes a new reader, so nothing of the last one can show under it.
-            MailTextBody(text: text).id(key)
+            VStack(spacing: 0) {
+                if model.readerIsTextFallback { MailTextNotice(retry: { model.retryReader() }) }
+                MailTextBody(text: text)
+            }
+            .id(key)
         #if os(iOS)
         case .readyHTML(_, let html, let key):
             MailHTMLBody(html: html).id(key)
@@ -423,11 +427,21 @@ private struct MailBodyView: View {
 enum MailReaderSurface {
     static let cacheKey = "mail42-reader"
 
-    /// Whether the Mac shows a message in a web view (`BrowserSurface`, a WKWebView) or as plain text. The extension is a
-    /// sandboxed ExtensionKit process: opening the first message there crashed it (a missing Work42UI resource bundle, then
-    /// an XPC fault from the system's BoardServices while the web view started). Plain text needs no WebKit, so it is the
-    /// default until a web view is known to run in the extension; set this to true to bring the web reader back.
-    static let rendersWebView = false
+}
+
+/// "Showing text": above a message whose HTML couldn't be prepared or shown, with Retry (HTML is the reader; this is its fallback).
+private struct MailTextNotice: View {
+    let retry: () -> Void
+
+    var body: some View {
+        HStack(spacing: DT.s8) {
+            Text("Showing text").font(.system(size: DT.f10)).foregroundStyle(.secondary)
+            Button("Retry", action: retry).buttonStyle(.plain).font(.system(size: DT.f10, weight: .medium))
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 4)
+        .background(DT.chipFill)
+    }
 }
 
 /// A message as text, already read and cut by the model (`MailModel.prepareText`): its text part, or its HTML as text with the
@@ -483,7 +497,11 @@ private struct MailWebBody: View {
         guard let browser, let tab = browser.activeTabId ?? browser.tabs.first?.id,
               browser.tabs.first(where: { $0.id == tab })?.url != url
         else { return }
-        Task { try? await services.browser.updateTab(tab, title: nil, url: url, icon: nil) }
+        Task {
+            // The host refusing to point the web view at the page is a rendering failure: this message falls back to text.
+            do { try await services.browser.updateTab(tab, title: nil, url: url, icon: nil) }
+            catch { model.readerRenderingFailed(id: id) }
+        }
     }
 }
 
