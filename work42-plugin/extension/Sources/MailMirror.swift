@@ -9,7 +9,8 @@
 // chunks, and opens the copy read-only. Opening a WAL database with no `-shm` beside it makes SQLite rebuild the shared memory
 // from the `-wal`, so the copy shows every message Mail had committed when it was taken. The (large, rarely changing) database
 // is copied again only when its size or modified time changed; the (small, always changing) `-wal` is copied every time. A
-// copy during which the database changed is thrown away and taken again.
+// copy during which the database changed is thrown away and taken again. That staged copy is never opened: each `refresh()`
+// hands the reader a fresh clone in a folder of its own, so a connection that is still open is never unlinked under it.
 //
 // This file is only the copying. Nothing here writes Apple Mail's files: the bridge has no way to.
 
@@ -52,6 +53,7 @@ actor MailMirror {
     private let chunkLength: Int
     private var stamps: [String: Stamp] = [:]
     private var loadedStamps = false
+    private var purgedGenerations = false
 
     /// - Parameters:
     ///   - disk: the bridge (`services.diskRead`), or a test's stand-in.
@@ -121,7 +123,7 @@ actor MailMirror {
             if after == before {
                 stamps[remote] = after
                 saveStamps()
-                return local
+                return try publish(local)
             }
             // The database changed under the copy (Mail checkpointed): take it again, once more at most.
             stamps[remote] = nil
@@ -129,6 +131,46 @@ actor MailMirror {
                 throw MailMirrorError.failed("Apple Mail kept changing its index while it was being read. Try again in a moment.")
             }
         }
+    }
+
+    // MARK: - Generations
+
+    /// A folder of its own for each copy a reader opens: `gen-<uuid>/Envelope Index` (+ `-wal`).
+    private static let generationPrefix = "gen-"
+
+    /// The staged copy (which nothing ever opens, so `copy` may replace it) made into a copy a reader can open, in a new folder.
+    /// A reader's files are never replaced or unlinked while it has them open: SQLite fails every query on a connection whose
+    /// file was unlinked ("disk I/O error"). The database is cloned (copy-on-write on APFS: instant, and no second 300 MB); the
+    /// small `-wal` is copied. No `-shm` is made: SQLite builds one from the `-wal`.
+    private func publish(_ staged: URL) throws -> URL {
+        let fileManager = FileManager.default
+        if !purgedGenerations {
+            purgedGenerations = true    // folders left by an earlier run: nothing of ours can have them open
+            for name in (try? fileManager.contentsOfDirectory(atPath: directory.path)) ?? [] where name.hasPrefix(Self.generationPrefix) {
+                try? fileManager.removeItem(at: directory.appendingPathComponent(name))
+            }
+        }
+        let folder = directory.appendingPathComponent(Self.generationPrefix + UUID().uuidString, isDirectory: true)
+        let published = folder.appendingPathComponent(Self.localName)
+        do {
+            try fileManager.createDirectory(at: folder, withIntermediateDirectories: true)
+            guard copyfile(staged.path, published.path, nil, copyfile_flags_t(COPYFILE_DATA | COPYFILE_CLONE)) == 0 else {
+                throw MailMirrorError.failed("Could not make a copy of Apple Mail's index in the plugin's folder.")
+            }
+            let wal = staged.path + "-wal"
+            if fileManager.fileExists(atPath: wal) { try fileManager.copyItem(atPath: wal, toPath: published.path + "-wal") }
+        } catch {
+            try? fileManager.removeItem(at: folder)
+            throw error
+        }
+        return published
+    }
+
+    /// Removes a copy `refresh()` returned, with its `-wal` and the `-shm` SQLite made. Only after the reader has closed it.
+    nonisolated static func discard(_ copy: URL) {
+        let folder = copy.deletingLastPathComponent()
+        guard folder.lastPathComponent.hasPrefix(generationPrefix) else { return }
+        try? FileManager.default.removeItem(at: folder)
     }
 
     /// The `-wal` copied next to the database copy; a database with no `-wal` leaves none behind, and no `-shm` is ever kept

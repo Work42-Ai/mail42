@@ -698,6 +698,49 @@ struct MailControllerTests {
         #expect(await world.controller.isOpen)
     }
 
+    // 6b. the mirror is never replaced under an open index (the "disk I/O error" of 0.4.3)
+    private func generations(_ world: CtlWorld) -> [String] {
+        let left = (try? FileManager.default.contentsOfDirectory(atPath: world.folder.appendingPathComponent("mirror").path)) ?? []
+        return left.filter { $0.hasPrefix("gen-") }
+    }
+
+    @Test("refreshes while reads are running never fail, and leave one copy, then none after close()")
+    func refreshingNeverTearsAnOpenIndex() async throws {
+        let world = try CtlWorld(refreshInterval: 0)
+        #expect(try await world.controller.mailboxTree().count == 1)
+        for round in 0..<6 {
+            // Mail changes its index; several reads (each wanting a fresh mirror) overlap the copy and the swap.
+            try world.builder.setRead(rowid: 101, round % 2 == 0)
+            let controller = world.controller
+            try await withThrowingTaskGroup(of: Int.self) { group in
+                for _ in 0..<4 {
+                    group.addTask { try await controller.list(.init()).count }
+                    group.addTask { try await controller.mailboxTree().count }
+                }
+                for try await _ in group {}
+            }
+        }
+        #expect(await world.controller.refreshCount > 1)
+        #expect(generations(world).count == 1, "\(generations(world))")
+        await world.controller.close()
+        #expect(generations(world).isEmpty, "\(generations(world))")
+    }
+
+    @Test("a connection whose file was unlinked is dropped, the mirror opened again, and the read tried once more")
+    func anIOErrorReopens() async throws {
+        let world = try CtlWorld(refreshInterval: 3600)
+        #expect(try await world.controller.mailboxTree().count == 1)
+        #expect(await world.controller.refreshCount == 1)
+        // Something removes the open copy's files (what 0.4.3's own refresh used to do).
+        let mirror = world.folder.appendingPathComponent("mirror")
+        for name in generations(world) { try FileManager.default.removeItem(at: mirror.appendingPathComponent(name)) }
+
+        let list = try await world.controller.list(.init())
+        #expect(!list.isEmpty)
+        #expect(await world.controller.refreshCount >= 1)
+        #expect(generations(world).count == 1)
+    }
+
     // 7. an action invalidates the cached index
     @Test("after an action the next read looks at the mirror again, even inside the refresh interval")
     func anActionInvalidatesTheCache() async throws {
