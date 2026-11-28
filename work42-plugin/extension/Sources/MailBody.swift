@@ -381,6 +381,12 @@ nonisolated enum MailBodyHTMLText {
         return normalize(MailBodyEntities.decode(String(decoding: out, as: UTF8.self)))
     }
 
+    /// `text` cut to `limit` characters with an ellipsis on its own line, or unchanged when it fits (a newsletter can be megabytes).
+    static func clipped(_ text: String, to limit: Int) -> String {
+        guard text.count > limit else { return text }
+        return String(text.prefix(limit)) + "\n\n\u{2026}"
+    }
+
     /// Collapses runs of spaces, trims each line, and limits blank lines to one.
     static func normalize(_ text: String) -> String {
         var lines: [String] = []

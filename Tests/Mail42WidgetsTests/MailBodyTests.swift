@@ -819,4 +819,11 @@ struct MailBodyHTMLTextTests {
         let text = plain("<div><span>The secret word is</span> <i>quokkabody</i>.</div>")
         #expect(text.contains("quokkabody"))
     }
+
+    @Test func clippedLeavesAShortTextAloneAndCutsALongOne() {
+        #expect(MailBodyHTMLText.clipped("hello", to: 5) == "hello")
+        #expect(MailBodyHTMLText.clipped("", to: 0) == "")
+        #expect(MailBodyHTMLText.clipped("hello world", to: 5) == "hello\n\n\u{2026}")
+        #expect(MailBodyHTMLText.clipped("e\u{0301}e\u{0301}e\u{0301}", to: 2) == "e\u{0301}e\u{0301}\n\n\u{2026}")   // counts characters, not scalars
+    }
 }

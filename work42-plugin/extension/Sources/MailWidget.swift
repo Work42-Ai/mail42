@@ -76,7 +76,12 @@ final class MailWidget: Work42Widget, Work42WidgetCustomHeader {
     }
 
     func makeHeaderView() -> AnyView {
+        #if os(macOS)
+        // The search and the actions are drawn inside the tile on the Mac (MailSplit); see MailHeaderTitle.
+        AnyView(MailHeaderTitle(model: model))
+        #else
         AnyView(MailHeader(model: model))
+        #endif
     }
 
 }

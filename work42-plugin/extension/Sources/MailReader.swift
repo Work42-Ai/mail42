@@ -391,7 +391,15 @@ private struct MailBodyView: View {
         case .loading:
             ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
         case .ready(let id, let url, _):
+            #if os(macOS)
+            if MailReaderSurface.rendersWebView {
+                MailWebBody(model: model, services: services, id: id, url: url)
+            } else {
+                MailTextBody(url: url)
+            }
+            #else
             MailWebBody(model: model, services: services, id: id, url: url)
+            #endif
         #if os(iOS)
         case .readyHTML(_, let html, let key):
             MailHTMLBody(html: html).id(key)
@@ -418,6 +426,56 @@ private struct MailBodyView: View {
 /// web-content process; `MailWidget.deactivate` tears it down.
 enum MailReaderSurface {
     static let cacheKey = "mail42-reader"
+
+    /// Whether the Mac shows a message in a web view (`BrowserSurface`, a WKWebView) or as plain text. The extension is a
+    /// sandboxed ExtensionKit process: opening the first message there crashed it (a missing Work42UI resource bundle, then
+    /// an XPC fault from the system's BoardServices while the web view started). Plain text needs no WebKit, so it is the
+    /// default until a web view is known to run in the extension; set this to true to bring the web reader back.
+    static let rendersWebView = false
+}
+
+/// A message as text: the written page fetched from the artifact server, reduced by `MailBodyHTMLText`. No web view.
+private struct MailTextBody: View {
+    let url: URL
+    @State private var text: String?
+    @State private var failed = false
+
+    /// A newsletter can be megabytes of text; a Text view that long stalls.
+    private static let maxCharacters = 200_000
+
+    var body: some View {
+        Group {
+            if let text {
+                ScrollView {
+                    Text(text)
+                        .font(.system(size: DT.f12))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(DT.s20)
+                }
+            } else if failed {
+                MailPlaceholder(
+                    symbol: "exclamationmark.triangle", title: "Couldn\u{2019}t show the message",
+                    text: "Open it in Mail to read it.")
+            } else {
+                ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .task(id: url) {
+            text = nil
+            failed = false
+            do {
+                let (data, _) = try await URLSession.shared.data(from: url)
+                let html = String(decoding: data, as: UTF8.self)
+                let plain = await Task.detached(priority: .userInitiated) { MailBodyHTMLText.plain(from: html) }.value
+                text = MailBodyHTMLText.clipped(plain, to: Self.maxCharacters)
+            } catch is CancellationError {
+                return
+            } catch {
+                failed = true
+            }
+        }
+    }
 }
 
 private struct MailWebBody: View {
