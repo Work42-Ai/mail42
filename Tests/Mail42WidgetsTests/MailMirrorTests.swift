@@ -283,14 +283,101 @@ struct MailMirrorTests {
         defer { try? FileManager.default.removeItem(at: directory) }
         let bridge = FakeBridge()
         let mirror = MailMirror(disk: bridge, library: library.library, directory: directory)
-        let copy = try await mirror.refresh()
-        try Data("stale".utf8).write(to: URL(fileURLWithPath: copy.path + "-shm"))
+        let first = try await mirror.refresh()
+        try Data("stale".utf8).write(to: URL(fileURLWithPath: first.path + "-shm"))
         try library.checkpoint()                      // TRUNCATE leaves an empty -wal; remove it as a quiet Mail does
         try? FileManager.default.removeItem(atPath: library.index + "-wal")
         try? FileManager.default.removeItem(atPath: library.index + "-shm")
-        _ = try await mirror.refresh()
+        let copy = try await mirror.refresh()
         #expect(!FileManager.default.fileExists(atPath: copy.path + "-wal"))
         #expect(!FileManager.default.fileExists(atPath: copy.path + "-shm"))
+    }
+
+    // MARK: A copy that is open is never replaced
+
+    @Test("a refresh leaves a copy that a connection has open untouched, and that connection keeps working")
+    func openCopySurvivesARefresh() async throws {
+        let library = try Library()
+        try library.insert(["one", "two"])
+        try library.checkpoint()
+        try library.insert(["three"])
+        let directory = mirrorDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mirror = MailMirror(disk: FakeBridge(), library: library.library, directory: directory)
+        let first = try await mirror.refresh()
+        let open = try MailSQLite(path: first.path)
+        func count(_ db: MailSQLite) throws -> Int64? { try db.scalarInt("SELECT COUNT(*) FROM messages") }
+        #expect(try count(open) == 3)
+
+        // Mail checkpoints (the database file changes) and writes more: both the database and the -wal are copied again.
+        try library.insert(["four"])
+        try library.checkpoint()
+        try library.insert(["five"])
+        let second = try await mirror.refresh()
+
+        #expect(second != first, "the new mirror is a new file, not a replacement of the one that is open")
+        #expect(try count(open) == 3, "the connection that was open still reads its copy")
+        #expect(try count(open) == 3)
+        #expect(try subjects(in: second) == ["one", "two", "three", "four", "five"])
+        open.close()
+        MailMirror.discard(first)
+        #expect(!FileManager.default.fileExists(atPath: first.path))
+        #expect(try subjects(in: second).count == 5, "discarding the old copy leaves the new one")
+    }
+
+    @Test("an open connection is not torn when the mirror's staged files are replaced under it by a refresh that finds a new -wal only")
+    func walOnlyRefreshKeepsTheOpenCopy() async throws {
+        let library = try Library()
+        try library.insert(["one"])
+        try library.checkpoint()
+        try library.insert(["two"])
+        let directory = mirrorDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mirror = MailMirror(disk: FakeBridge(), library: library.library, directory: directory)
+        let first = try await mirror.refresh()
+        let open = try MailSQLite(path: first.path)
+        #expect(try open.scalarInt("SELECT COUNT(*) FROM messages") == 2)
+        let inode = try FileManager.default.attributesOfItem(atPath: first.path)[.systemFileNumber] as? Int
+        let walInode = try FileManager.default.attributesOfItem(atPath: first.path + "-wal")[.systemFileNumber] as? Int
+
+        try library.insert(["three"])                // only the -wal moves
+        _ = try await mirror.refresh()
+        #expect(try FileManager.default.attributesOfItem(atPath: first.path)[.systemFileNumber] as? Int == inode)
+        #expect(try FileManager.default.attributesOfItem(atPath: first.path + "-wal")[.systemFileNumber] as? Int == walInode,
+                "the -wal the open connection uses was not replaced")
+        #expect(try open.scalarInt("SELECT COUNT(*) FROM messages") == 2)
+        open.close()
+    }
+
+    @Test("copies a refresh made are removed by discard, and a leftover from an earlier run is removed by the next refresh")
+    func discardAndPurge() async throws {
+        let library = try Library()
+        try library.insert(["one"])
+        let directory = mirrorDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let stale = directory.appendingPathComponent("gen-OLD", isDirectory: true)
+        try FileManager.default.createDirectory(at: stale, withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: stale.appendingPathComponent("Envelope Index"))
+
+        let mirror = MailMirror(disk: FakeBridge(), library: library.library, directory: directory)
+        let copy = try await mirror.refresh()
+        #expect(!FileManager.default.fileExists(atPath: stale.path))
+        MailMirror.discard(copy)
+        #expect(!FileManager.default.fileExists(atPath: copy.deletingLastPathComponent().path))
+        // Anything that is not a mirror generation is left alone.
+        let other = directory.appendingPathComponent("keep")
+        try Data("x".utf8).write(to: other)
+        MailMirror.discard(other)
+        #expect(FileManager.default.fileExists(atPath: other.path))
+    }
+
+    @Test("SQLite's I/O failures are told apart from other errors")
+    func ioFailureDetection() {
+        #expect(MailSQLite.isIOFailure(MailIndexError.database("step failed: disk I/O error")))
+        #expect(MailSQLite.isIOFailure(MailIndexError.database("vnode unlinked while in use")))
+        #expect(!MailSQLite.isIOFailure(MailIndexError.database("step failed: no such table: x")))
+        #expect(!MailSQLite.isIOFailure(MailIndexError.notFound("message 1")))
+        #expect(!MailSQLite.isIOFailure(NSError(domain: "x", code: 1)))
     }
 
     // MARK: Access

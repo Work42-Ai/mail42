@@ -882,14 +882,32 @@ nonisolated extension MailCtl {
         /// refresh makes a newer one meanwhile.
         private func withIndex<T>(_ body: (MailIndex, BodyReader) async throws -> T) async throws -> T {
             try Task.checkCancellation()                // a caller that was cancelled (a closed stream) starts no refresh
-            let ready: (MailIndex, BodyReader)
-            do { ready = try await fresh() } catch { throw MailCtl.failure(from: error) }
-            active += 1
-            defer {
-                active -= 1
-                if active == 0 { closeRetired() }
+            var retried = false
+            while true {
+                let ready: (MailIndex, BodyReader)
+                do { ready = try await fresh() } catch { throw MailCtl.failure(from: error) }
+                active += 1
+                defer {
+                    active -= 1
+                    if active == 0 { closeRetired() }
+                }
+                do { return try await body(ready.0, ready.1) } catch {
+                    // A connection whose file went away fails every query with SQLITE_IOERR: drop it, open the mirror again, and
+                    // run the query once more. A second failure is the real error.
+                    guard !retried, MailSQLite.isIOFailure(error) else { throw MailCtl.failure(from: error) }
+                    retried = true
+                    if index === ready.0 { dropIndex() }
+                }
             }
-            do { return try await body(ready.0, ready.1) } catch { throw MailCtl.failure(from: error) }
+        }
+
+        /// Retires the open index so the next read mirrors and opens afresh.
+        private func dropIndex() {
+            if let old = index { retired.append(old) }
+            index = nil
+            reader = nil
+            refreshedAt = nil
+            lastStamp = nil
         }
 
         private func fresh() async throws -> (MailIndex, BodyReader) {
@@ -932,11 +950,14 @@ nonisolated extension MailCtl {
                 refreshedAt = epoch == invalidations ? Date() : nil
                 return
             }
-            let copy = try await mirror.refresh()
+            let copy = try await mirror.refresh()       // a copy of its own: the index still open is not touched
+            var installed = false
+            defer { if !installed { MailMirror.discard(copy) } }
             try stillCurrent()
             let names = await accountNames.load().accounts
             try stillCurrent()
             let opened = try MailIndex(database: copy, accounts: names)    // no await from here to the end: nothing can close in between
+            installed = true
             if let old = index { retired.append(old) }
             index = opened
             reader = BodyReader(disk: disk, root: root, configuration: configuration)
@@ -962,7 +983,10 @@ nonisolated extension MailCtl {
         }
 
         private func closeRetired() {
-            for old in retired { old.close() }
+            for old in retired {
+                old.close()
+                MailMirror.discard(old.database)
+            }
             retired.removeAll()
         }
 

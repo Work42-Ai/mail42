@@ -1,6 +1,6 @@
 manifest_version: 2
 name: mail42
-version: 0.4.3
+version: 0.4.4
 description: >
   Local email for you and your agents, with no command-line tool or background service to install. Provides the Mail widget
   (a lightweight reader over every Apple Mail account, with highlight-to-comment) and the `mail` MCP tools that let agents search,

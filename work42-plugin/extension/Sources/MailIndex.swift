@@ -69,6 +69,14 @@ nonisolated final class MailSQLite: @unchecked Sendable {
 
     deinit { close() }
 
+    /// Whether `error` is SQLite saying the file under the connection is gone or unreadable (`SQLITE_IOERR`: "disk I/O error",
+    /// or "vnode unlinked while in use"). Such a connection is dead for good; reopening the file is the remedy.
+    static func isIOFailure(_ error: any Error) -> Bool {
+        guard case .database(let text)? = error as? MailIndexError else { return false }
+        let lowered = text.lowercased()
+        return lowered.contains("disk i/o error") || lowered.contains("unlinked")
+    }
+
     func close() {
         lock.lock()
         defer { lock.unlock() }
@@ -218,6 +226,8 @@ nonisolated final class MailIndex: @unchecked Sendable {
     static let smallMailbox: Int64 = 20_000
 
     let db: MailSQLite
+    /// The copy this has open (`MailMirror.discard` removes it once this is closed).
+    let database: URL
     private let accounts: [String: MailIndexAccountInfo]
     let hasSummary: Bool
     private let hasDateSent: Bool
@@ -232,6 +242,7 @@ nonisolated final class MailIndex: @unchecked Sendable {
     init(database: URL, accounts: [String: MailIndexAccountInfo] = [:]) throws {
         let db = try MailSQLite(path: database.path)
         self.db = db
+        self.database = database
         self.accounts = accounts
         for (table, columns) in Self.requiredColumns {
             let present = try db.columns(of: table)
