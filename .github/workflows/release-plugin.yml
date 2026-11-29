@@ -1,0 +1,155 @@
+# Release the mail42 plugin as a Work42-signed, notarized package (WOR-886, spec AC11).
+#
+# On a tag v<version>: check the tag is plugin.yaml's version, download the Work42 release named in .work42-version (from
+# Work42-Ai/work42-releases), import the Developer ID certificate into a temporary keychain, store the notary profile `work42`,
+# run that Work42's `work42 plugin package` on work42-plugin/ (build, Developer ID-sign, notarize, staple, verify), and publish
+# mail42-<version>.zip and release.json as the GitHub Release of the tag. Work42's BuiltInPlugins.json then pins that zip by
+# version, url and SHA-256.
+#
+# scripts/release-plugin.sh does the same from a Mac (and is what releases use while this workflow cannot package an
+# extension plugin: see the Package step).
+#
+# Repository secrets (Settings -> Secrets and variables -> Actions). The workflow stops before building when one is missing:
+#   DEVELOPER_ID_P12           the "Developer ID Application" certificate with its private key, exported as .p12, base64-encoded
+#   DEVELOPER_ID_P12_PASSWORD  the password the .p12 was exported with
+#   NOTARY_KEY_ID              the App Store Connect API key's id (Users and Access -> Integrations -> App Store Connect API)
+#   NOTARY_ISSUER_ID           that key's issuer id
+#   NOTARY_KEY_P8              the contents of that key's AuthKey_<id>.p8 file
+
+name: Release plugin
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PLUGIN: mail42
+  PLUGIN_PATH: work42-plugin
+
+jobs:
+  release:
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the secrets are set
+        env:
+          DEVELOPER_ID_P12: ${{ secrets.DEVELOPER_ID_P12 }}
+          DEVELOPER_ID_P12_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+          NOTARY_KEY_P8: ${{ secrets.NOTARY_KEY_P8 }}
+        run: |
+          missing=""
+          for name in DEVELOPER_ID_P12 DEVELOPER_ID_P12_PASSWORD NOTARY_KEY_ID NOTARY_ISSUER_ID NOTARY_KEY_P8; do
+            [[ -n "${!name}" ]] || missing="$missing $name"
+          done
+          if [[ -n "$missing" ]]; then
+            echo "::error::missing repository secrets:$missing (see the top of .github/workflows/release-plugin.yml)"
+            exit 1
+          fi
+
+      - name: Check the tag is plugin.yaml's name and version
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          yaml="$PLUGIN_PATH/plugin.yaml"
+          field() { sed -n "s/^$1:[[:space:]]*[\"']\{0,1\}\([^\"' #]*\).*\$/\1/p" "$yaml" | head -n 1; }
+          [[ "$(field name)" == "$PLUGIN" ]] || { echo "::error::$yaml names '$(field name)', not $PLUGIN"; exit 1; }
+          [[ "$(field version)" == "$version" ]] \
+            || { echo "::error::tag $GITHUB_REF_NAME is version $version, but $yaml is version $(field version)"; exit 1; }
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Download the Work42 release in .work42-version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # One line, the Work42 version (0.0.33; scripts/release-plugin.sh reads the same file); its release tag is v<version>.
+          pinned="$(tr -d '[:space:]' < .work42-version)"
+          [[ "$pinned" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::.work42-version must be a Work42 version like 0.0.33 (got '$pinned')"; exit 1; }
+          tag="v${pinned#v}"
+          dmg="Work42-${tag#v}.dmg"
+          dir="$RUNNER_TEMP/work42"
+          mkdir -p "$dir"
+          gh release download "$tag" --repo Work42-Ai/work42-releases --pattern "$dmg" --pattern "$dmg.sha256" --dir "$dir"
+          # The .sha256 asset is "<hash>  <path on the build machine>": compare the hash only.
+          want="$(awk '{print $1}' "$dir/$dmg.sha256")"
+          got="$(shasum -a 256 "$dir/$dmg" | awk '{print $1}')"
+          [[ -n "$want" && "$got" == "$want" ]] || { echo "::error::$dmg has SHA-256 $got, not the published $want"; exit 1; }
+          hdiutil attach "$dir/$dmg" -nobrowse -readonly -noautoopen -mountpoint "$dir/mount" >/dev/null
+          ditto "$dir/mount/Work42.app" "$dir/Work42.app"
+          hdiutil detach "$dir/mount" >/dev/null
+          work42="$dir/Work42.app/Contents/MacOS/work42"
+          "$work42" plugin package --help >/dev/null 2>&1 \
+            || { echo "::error::Work42 $tag has no 'work42 plugin package'; set .work42-version to a release that has it"; exit 1; }
+          echo "WORK42_TAG=$tag" >> "$GITHUB_ENV"
+          echo "WORK42_APP=$dir/Work42.app" >> "$GITHUB_ENV"
+          echo "WORK42=$work42" >> "$GITHUB_ENV"
+
+      - name: Import the Developer ID certificate into a temporary keychain
+        env:
+          DEVELOPER_ID_P12: ${{ secrets.DEVELOPER_ID_P12 }}
+          DEVELOPER_ID_P12_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
+        run: |
+          keychain="$RUNNER_TEMP/release.keychain-db"
+          password="$(uuidgen)"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          printf '%s' "$DEVELOPER_ID_P12" | base64 --decode > "$RUNNER_TEMP/developer-id.p12"
+          security import "$RUNNER_TEMP/developer-id.p12" -k "$keychain" -P "$DEVELOPER_ID_P12_PASSWORD" -f pkcs12 \
+            -T /usr/bin/codesign -T /usr/bin/security
+          rm -f "$RUNNER_TEMP/developer-id.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" >/dev/null
+          # First in the search list and the default, so codesign finds the identity and notarytool the profile.
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          security default-keychain -d user -s "$keychain"
+          security find-identity -v -p codesigning "$keychain" | grep -q '"Developer ID Application: ' \
+            || { echo "::error::DEVELOPER_ID_P12 holds no Developer ID Application identity"; exit 1; }
+          echo "KEYCHAIN=$keychain" >> "$GITHUB_ENV"
+
+      - name: Store the notary profile `work42`
+        env:
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+          NOTARY_KEY_P8: ${{ secrets.NOTARY_KEY_P8 }}
+        run: |
+          key="$RUNNER_TEMP/AuthKey_$NOTARY_KEY_ID.p8"
+          printf '%s\n' "$NOTARY_KEY_P8" > "$key"
+          xcrun notarytool store-credentials work42 --key "$key" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID" \
+            --keychain "$KEYCHAIN"
+          rm -f "$key"
+
+      - name: Package (build, sign, notarize, verify)
+        run: |
+          # For runtime: extension, `plugin package` reads the extension's MCP tools from a running Work42 that has this
+          # version installed (WOR-895); a runner has none, so this step fails until packaging can do without it.
+          "$WORK42" plugin package "$PLUGIN_PATH" --app "$WORK42_APP" --out dist
+          zip="dist/$PLUGIN-$VERSION.zip"
+          [[ -f "$zip" && -f dist/release.json ]] || { echo "::error::plugin package did not write $zip and dist/release.json"; exit 1; }
+          [[ "$(plutil -extract id raw -o - dist/release.json)" == "$PLUGIN" && "$(plutil -extract version raw -o - dist/release.json)" == "$VERSION" ]] \
+            || { echo "::error::dist/release.json is not $PLUGIN $VERSION"; exit 1; }
+          [[ "$(plutil -extract sha256 raw -o - dist/release.json)" == "$(shasum -a 256 "$zip" | awk '{print $1}')" ]] \
+            || { echo "::error::dist/release.json's sha256 is not the zip's"; exit 1; }
+
+      - name: Create the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha="$(plutil -extract sha256 raw -o - dist/release.json)"
+          gh release create "$GITHUB_REF_NAME" "dist/$PLUGIN-$VERSION.zip" dist/release.json --verify-tag \
+            --title "$PLUGIN $VERSION" \
+            --notes "Work42-signed, notarized package of $PLUGIN $VERSION, built with Work42 $WORK42_TAG. SHA-256 \`$sha\`."
+
+      - name: Remove the temporary keychain
+        if: always()
+        run: |
+          [[ -z "${KEYCHAIN:-}" ]] || security delete-keychain "$KEYCHAIN" || true
+          rm -f "$RUNNER_TEMP/developer-id.p12" "$RUNNER_TEMP"/AuthKey_*.p8
