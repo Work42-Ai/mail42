@@ -107,3 +107,5 @@ Work 42 asks the person itself, through its pill, the first time a tool needs on
 tool answers `fda_denied` or `automation_denied`, tell the person which permission is missing and that Work 42 will ask for it
 (do not try to work around it); then try again once they say it is granted. `no_mail_data` means Apple Mail has no accounts or
 has never been opened. The tools run on the Mac: if the Mac is asleep or Work 42 is not running there, they do not answer.
+
+`open_new_draft` opens a new draft on the Mac with optional `subject` and `body`. It never sends. The current Apple Event bridge cannot insert recipients; add To, Cc and Bcc in Mail on the Mac.
