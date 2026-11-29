@@ -161,6 +161,7 @@ struct MailToolsTests {
         ("archive_message", true, ["id"]),
         ("delete_message", true, ["id"]),
         ("junk_message", true, ["id"]),
+        ("open_new_draft", true, []),
         ("open_reply_draft", true, ["id"]),
         ("open_in_mail", true, ["id"]),
     ]

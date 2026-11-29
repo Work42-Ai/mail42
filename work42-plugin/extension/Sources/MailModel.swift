@@ -280,9 +280,15 @@ final class MailModel {
             await self?.bootstrap()
             guard let self else { return }
             // Nothing is asked on a timer: the transport says when Mail changed.
-            for await _ in self.mailStore.changes() {
+            for await change in self.mailStore.changes() {
                 guard !Task.isCancelled else { return }
-                await self.mailChanged()
+                if change.hasPrefix(MailPluginToolsTransport.connectionFailurePrefix) {
+                    self.state = .failed(String(change.dropFirst(MailPluginToolsTransport.connectionFailurePrefix.count)))
+                } else if self.state != .ready {
+                    await self.bootstrap()
+                } else {
+                    await self.mailChanged()
+                }
             }
         }
     }
@@ -585,7 +591,11 @@ final class MailModel {
         return boxes.filter { $0.id != envelope.mailbox.id }
     }
 
+    private(set) var actionsInFlight = 0
+
     func perform(_ action: MailAction) async {
+        actionsInFlight += 1
+        defer { actionsInFlight -= 1 }
         switch action {
         case .newMessage:
             await run(["draft", "new"], failure: "Couldn't open a new message in Mail")

@@ -21,7 +21,7 @@
 // transport threw them); a failure of the tool itself (`fda_denied`, `not_found`, `bad_query`, …) comes back as the CLI printed it, a
 // non-zero status and the error envelope.
 //
-// Not mappable (they answer `unsupported_in_extension` or `usage`, never run something else): `draft new` (no tool), `message read --out`
+// Not mappable (they answer `unsupported_in_extension` or `usage`, never run something else): `message read --out`
 // and `--headers`, `permissions open|automation`. Differences that are answered, not refused: `--limit` above a tool's 100 pages a list
 // or a search with `before_id` (a search up to 500 results), `attachment save --to` saves where the tool does (the Mac's attachments
 // folder), and `message resolve --prefer-mailbox` is passed to `get_message_link` as `prefer_mailbox`.
@@ -32,12 +32,13 @@ import Work42PluginKit
 nonisolated final class MailPluginToolsTransport: MailTransport, @unchecked Sendable {
 
     private static let mcp = "mail"
+    static let connectionFailurePrefix = "remote-failure:"
 
     /// The tools that change something (`changesData` in MailTools: the user's mail, a saved file, a window opened in Mail): a call lost on
     /// the way to one of these may have run, and is never run again.
     static let changing: Set<String> = [
         "mark_message", "move_message", "archive_message", "delete_message", "junk_message", "open_reply_draft",
-        "save_attachment", "open_in_mail",
+        "save_attachment", "open_in_mail", "open_new_draft",
     ]
 
     private let tools: any WidgetPluginToolService
@@ -66,8 +67,8 @@ nonisolated final class MailPluginToolsTransport: MailTransport, @unchecked Send
         }
     }
 
-    /// A signal each time the mailbox counters changed. The first read is what is there now (the widget has just read it); each later
-    /// different one is a change and carries the signature (`id:total:unread,…`). The Mac is asked only while the stream has a consumer,
+    /// A signal for the first snapshot, changed counters, and recovery (even with unchanged counters). A lost connection yields
+    /// a failure marker so the model can show why its snapshot is stale. Successful snapshots carry the signature (`id:total:unread,…`). The Mac is asked only while the stream has a consumer,
     /// and less often (the interval doubles, up to `maxBackoff`) while it does not answer.
     func changes() -> AsyncStream<String> {
         let interval = pollInterval
@@ -78,15 +79,22 @@ nonisolated final class MailPluginToolsTransport: MailTransport, @unchecked Send
             let task = Task { [self] in
                 var last: String?
                 var delay = interval
+                var disconnected = false
                 while !Task.isCancelled {
                     do {
                         let signature = try await mailboxSignature()
                         delay = interval
-                        if let last, last != signature { continuation.yield(signature) }
+                        if disconnected || last == nil || last != signature { continuation.yield(signature) }
+                        disconnected = false
                         last = signature
                     } catch is CancellationError {
                         break
                     } catch {
+                        let failure = (error as? Refusal)?.failure ?? (error as? MailFailure)
+                        if !disconnected {
+                            continuation.yield(Self.connectionFailurePrefix + (failure?.message ?? "Mac asleep or unreachable. Wake your Mac and reconnect."))
+                        }
+                        disconnected = true
                         delay = min(delay * 2, ceiling)
                     }
                     try? await Task.sleep(for: delay)
@@ -173,6 +181,8 @@ nonisolated final class MailPluginToolsTransport: MailTransport, @unchecked Send
                 return MailFailure(code: "outcome_unknown", message: changing ? checkOnMac : "Your Mac didn\u{2019}t confirm its answer.")
             case PluginRemoteFailure.notPermitted:
                 return MailFailure(code: "not_permitted", message: failure.message)
+            case "bad_reply", "bad_output":
+                return changing ? MailFailure.outcomeUnknown : Refusal(failure: MailFailure(code: failure.code, message: failure.message))
             case "invalid_arguments":
                 return Refusal(failure: MailFailure(code: "usage", message: failure.message))
             default:
@@ -390,8 +400,13 @@ nonisolated final class MailPluginToolsTransport: MailTransport, @unchecked Send
                 tool = "open_reply_draft"
                 arguments = ["id": .string(ref), "mode": .string(kind == "reply-all" ? "reply_all" : kind)]
             case "new":
-                throw Refusal(failure: MailFailure(
-                    code: "unsupported_in_extension", message: "A new message can\u{2019}t be started from this device yet: start it on your Mac."))
+                guard !args.contains("--to"), !args.contains("--cc"), !args.contains("--bcc") else {
+                    throw Refusal(failure: MailFailure(code: "unsupported_by_automation",
+                        message: "Recipients on a new draft are not supported by the Apple Event bridge. Add them in Mail on your Mac."))
+                }
+                tool = "open_new_draft"
+                if let subject = Words.value(args, "--subject") { arguments["subject"] = .string(subject) }
+                if let body = Words.value(args, "--body") { arguments["body"] = .string(body) }
             default:
                 throw Self.usage(usage)
             }

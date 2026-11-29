@@ -112,7 +112,7 @@ nonisolated struct MailMailbox: Codable, Equatable, Identifiable, Sendable {
 }
 
 /// What an action verb (`mark`, `move`, `archive`, …) prints: `{"ok":true,"link":…}`.
-nonisolated struct MailActionResult: Decodable, Sendable {
+nonisolated struct MailActionResult: Codable, Sendable {
     let ok: Bool
     let link: String?
 }

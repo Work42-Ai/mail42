@@ -706,6 +706,21 @@ enum MailTools {
                 }
             },
             PluginTool(
+                id: "open_new_draft",
+                description: "Opens a new draft in Apple Mail on the Mac, never sends it. Subject and body are supported. Recipients (to/cc/bcc) are not supported by the current Apple Event bridge; add them in Mail.",
+                input: .object([
+                    "subject": .string("Draft subject").optional,
+                    "body": .string("Draft plain text body").optional,
+                ]),
+                changesData: true) { args, context in
+                let subject = try args.optionalString("subject")
+                let body = try args.optionalString("body")
+                return try await run(sessions, context) { session in
+                    let result = try await session.controller.draft(.new(to: [], cc: [], subject: subject, body: body))
+                    return try .structured(result)
+                }
+            },
+            PluginTool(
                 id: "open_reply_draft",
                 description: "Opens a reply, reply-all or forward of a message in Mail's own compose window, pre-filled (recipients, subject, the quoted original, the user's signature). "
                     + "It is never sent: the user reads it and presses Send in Mail, and nothing here can send. Tell the user the draft is open.",

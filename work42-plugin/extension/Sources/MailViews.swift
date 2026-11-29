@@ -30,9 +30,18 @@ struct MailBody: View {
         Group {
             switch model.state {
             case .loading:
+                #if os(iOS)
+                ProgressView("Waiting for the Mac…")
+                #else
                 MailSkeleton()
+                #endif
             case .needsAccess:
+                #if os(iOS)
+                MailPlaceholder(symbol: "lock", title: "Allow access on your Mac",
+                    text: "Open Settings → Plugins → mail42 → Permissions on your Mac and allow Full Disk Access.")
+                #else
                 MailAccessView(model: model)
+                #endif
             case .noMail:
                 MailPlaceholder(
                     symbol: "tray", title: "No Mail accounts found",
@@ -48,6 +57,11 @@ struct MailBody: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        #if os(iOS)
+        .safeAreaInset(edge: .top) {
+            if model.actionsInFlight > 0 { ProgressView("Waiting for the Mac…").padding(8) }
+        }
+        #endif
         // Loading → ready (or into setup) settles in instead of snapping.
         .animation(.easeInOut(duration: 0.3), value: model.state)
         .task { model.attach(owner: owner, services: services) }
