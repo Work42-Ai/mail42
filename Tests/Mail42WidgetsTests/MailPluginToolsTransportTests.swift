@@ -215,6 +215,51 @@ struct MailPluginToolsTransportTests {
         }
     }
 
+    @Test("new draft calls the Mac once with subject/body; recipients are refused before dispatch")
+    func newDraft() async throws {
+        let mac = try Mac()
+        defer { mac.cleanUp() }
+        _ = try await mac.ok(["draft", "new", "--subject", "Hello", "--body", "A draft"])
+        let calls = mac.fake.calls(of: "open_new_draft")
+        #expect(calls.count == 1)
+        #expect(calls.first?.arguments == ["subject": .string("Hello"), "body": .string("A draft")])
+        #expect(mac.world.automation.requests == [MailAct.newDraft(subject: "Hello", body: "A draft"), MailAct.activate()])
+        for flag in ["--to", "--cc", "--bcc"] {
+            #expect(await ctlFailure { try await mac.store.json(MailActionResult.self, ["draft", "new", flag, "a@example.com"]) }?.code == "unsupported_by_automation")
+        }
+        #expect(mac.fake.calls(of: "open_new_draft").count == 1)
+    }
+
+    @Test("the widget model recovers from failed bootstrap and unchanged-counter reconnect without replaying actions")
+    func modelReconnect() async throws {
+        let mac = try Mac()
+        defer { mac.cleanUp() }
+        mac.fake.fail { _, _ in unreachable }
+        let model = MailModel(makeTransport: { _ in mac.transport })
+        let owner = UUID()
+        model.attach(owner: owner, services: nil)
+        defer { model.detach(owner: owner) }
+        try await ctlEventually { if case .failed = model.state { return true }; return false }
+        mac.fake.fail(nil)
+        try await ctlEventually { model.state == .ready }
+        let ids = model.envelopes.map(\.id)
+        mac.fake.fail { _, _ in unreachable }
+        try await ctlEventually { if case .failed = model.state { return true }; return false }
+        mac.fake.fail(nil)
+        try await ctlEventually { model.state == .ready }
+        #expect(model.envelopes.map(\.id) == ids)
+        #expect(mac.fake.calls.allSatisfy { !MailPluginToolsTransport.changing.contains($0.tool) })
+    }
+
+    @Test("a malformed new-draft reply is outcome_unknown and is never retried")
+    func draftMalformedReply() async throws {
+        let mac = try Mac()
+        defer { mac.cleanUp() }
+        mac.fake.fail { _, _ in PluginToolFailure(code: "bad_reply", message: "Unreadable reply") }
+        #expect(await ctlFailure { try await mac.transport.run(["draft", "new"]) }?.code == "outcome_unknown")
+        #expect(mac.fake.calls(of: "open_new_draft").count == 1)
+    }
+
     // MARK: Reading, decoded as the widget does
 
     @Test("mailbox list and envelope list decode into the widget's models, dates and counters intact")
@@ -410,12 +455,12 @@ struct MailPluginToolsTransportTests {
         #expect(world.automation.requests.last?.eventClass == "GURL")
     }
 
-    @Test("what has no tool or no meaning here is refused, never run as something else: draft new, --out, --headers, permissions open, unknown verbs")
+    @Test("what has no tool or no meaning here is refused, never run as something else: --out, --headers, permissions open, unknown verbs")
     func unsupported() async throws {
         let mac = try Mac()
         defer { mac.cleanUp() }
         for (command, code) in [
-            (["draft", "new", "--json"], "unsupported_in_extension"),
+
             (["message", "read", "101", "--html", "--out", "/tmp/x.html", "--json"], "unsupported_in_extension"),
             (["message", "read", "101", "--headers", "--json"], "usage"),
             (["permissions", "open", "--json"], "unsupported_in_extension"),
@@ -555,7 +600,7 @@ struct MailPluginToolsTransportTests {
         let mac = try Mac()
         defer { mac.cleanUp() }
         for command in [["mark", "101", "read"], ["move", "103", "Archive"], ["archive", "103"], ["delete", "103"], ["junk", "103"],
-                        ["draft", "reply", "101"], ["attachment", "save", "103", "2", "--to", "~/Downloads"], ["open", "101"]] {
+                        ["draft", "new"], ["draft", "reply", "101"], ["attachment", "save", "103", "2", "--to", "~/Downloads"], ["open", "101"]] {
             for error in [outcomeUnknown as any Error, URLError(.networkConnectionLost)] {
                 mac.fake.fail { _, _ in error }
                 let before = mac.fake.calls.count
@@ -597,7 +642,7 @@ struct MailPluginToolsTransportTests {
 
     private static let changingCommands: [[String]] = [
         ["mark", "101", "read"], ["move", "103", "Archive"], ["archive", "103"], ["delete", "103"], ["junk", "103"],
-        ["draft", "reply", "101"], ["attachment", "save", "103", "2", "--to", "~/Downloads"], ["open", "101"],
+        ["draft", "new"], ["draft", "reply", "101"], ["attachment", "save", "103", "2", "--to", "~/Downloads"], ["open", "101"],
     ]
 
     @Test("a changing call cancelled after it was sent is outcome_unknown (check on your Mac); one cancelled before it was sent is a plain cancellation; a read is a plain cancellation")
@@ -804,7 +849,7 @@ struct MailPluginToolsTransportTests {
 
     // MARK: changes()
 
-    @Test("changes(): the first read is silent, a counter change yields the new signature once, and nothing changing yields nothing")
+    @Test("changes(): the first read refreshes state, a counter change yields the new signature once, and nothing changing yields nothing")
     func changesOnCounterChange() async throws {
         let world = try CtlWorld(refreshInterval: 0)
         let mac = try Mac(world)
@@ -815,16 +860,16 @@ struct MailPluginToolsTransportTests {
         defer { consumer.cancel() }
         try await ctlEventually { mac.fake.calls(of: "list_mailboxes").count >= 4 }
         #expect(mac.fake.calls(of: "list_mailboxes").count >= 4)
-        #expect(seen.values.isEmpty, "the first read, and the same counters after it, are not changes")
+        #expect(seen.values == [before], "the initial snapshot refreshes a model whose bootstrap failed")
 
         try world.builder.setMailboxCounts(id: 1, total: 9, unread: 8)
-        try await ctlEventually { !seen.values.isEmpty }
+        try await ctlEventually { seen.values.count == 2 }
         let after = try await mac.signature()
         #expect(after != before && after.hasPrefix("1:9:8"))
-        #expect(seen.values == [after])
+        #expect(seen.values == [before, after])
         let settled = mac.fake.calls(of: "list_mailboxes").count
         try await ctlEventually { mac.fake.calls(of: "list_mailboxes").count >= settled + 3 }
-        #expect(seen.values == [after], "unchanged counters yield nothing more")
+        #expect(seen.values == [before, after], "unchanged counters yield nothing more")
     }
 
     @Test("changes(): polls only while someone consumes it; cancelling the consumer stops it, close() ends the stream")
@@ -856,7 +901,7 @@ struct MailPluginToolsTransportTests {
         #expect(mac.fake.calls.count == closed, "no polling after close()")
     }
 
-    @Test("changes(): while the Mac does not answer the interval doubles up to the ceiling; it is not asked every tick; recovery is not a change")
+    @Test("changes(): while the Mac does not answer the interval doubles up to the ceiling; it is not asked every tick; recovery refreshes even unchanged counters")
     func changesBackOff() async throws {
         let mac = try Mac(poll: .milliseconds(30), maxBackoff: .milliseconds(120))
         defer { mac.cleanUp() }
@@ -873,14 +918,16 @@ struct MailPluginToolsTransportTests {
         let gaps = zip(polls, polls.dropFirst()).map { $0.1.at - $0.0.at }
         #expect(gaps.first.map { $0 >= .milliseconds(55) } == true)
         #expect(gaps.dropFirst(2).allSatisfy { $0 >= .milliseconds(110) }, "the ceiling is reached and held")
-        #expect(seen.values.isEmpty)
+        #expect(seen.values.count == 1 && seen.values[0].hasPrefix(MailPluginToolsTransport.connectionFailurePrefix))
 
-        // The Mac comes back: the poll goes on, and coming back is not a change.
+        // Recovery must wake the model even when the counters have not changed.
         mac.fake.fail(nil)
         let atRecovery = mac.fake.calls.count
         try await ctlEventually { mac.fake.calls.count >= atRecovery + 3 }
         #expect(mac.fake.calls.count >= atRecovery + 3)
-        #expect(seen.values.isEmpty, "the first answer after an outage is a read, not a change")
+        #expect(seen.values.count == 2)
+        #expect(seen.values.last == (try await mac.signature()))
+        #expect(mac.fake.calls.allSatisfy { $0.tool == "list_mailboxes" }, "reconnection never replays a mutation")
     }
 
     @Test("changes(): a signature is the counters as id:total:unread of every mailbox, and a counter that moved after an outage is a change")
@@ -895,12 +942,13 @@ struct MailPluginToolsTransportTests {
         let baseline = try await mac.signature()
 
         mac.fake.fail { _, _ in unreachable }
-        try await Task.sleep(for: .milliseconds(100))
+        try await ctlEventually { seen.values.contains { $0.hasPrefix(MailPluginToolsTransport.connectionFailurePrefix) } }
         try world.builder.setMailboxCounts(id: 2, total: 3, unread: 2)
         mac.fake.fail(nil)
-        try await ctlEventually { !seen.values.isEmpty }
+        try await ctlEventually { seen.values.count >= 3 }
         let moved = try await mac.signature()
-        #expect(moved != baseline && seen.values == [moved])
+        #expect(moved != baseline && seen.values.first == baseline && seen.values.last == moved)
+        #expect(seen.values[1].hasPrefix(MailPluginToolsTransport.connectionFailurePrefix))
         #expect(moved.split(separator: ",").count == 3 && moved.split(separator: ",").allSatisfy { $0.split(separator: ":").count == 3 })
     }
 }
