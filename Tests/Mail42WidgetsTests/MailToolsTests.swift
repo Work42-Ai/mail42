@@ -898,6 +898,151 @@ struct MailToolsTests {
     }
 }
 
+// MARK: - One controller per session, shared by the widget and the tools (WOR-900, 0.4.5)
+
+@MainActor
+@Suite("Mail controller sharing: the widget and the agent's tools lease one controller per session (WOR-900)")
+struct MailSharedControllerTests {
+
+    private func registry(_ world: CtlWorld, idle: Duration = .seconds(600), made: Counter? = nil) -> MailToolSessions {
+        MailToolSessions(idleTimeout: idle) { _, _ in
+            made?.value += 1
+            return MailToolSession(
+                controller: world.controller, saver: MailCtlDirectTransport(controller: world.controller, saveFolders: .init(roots: [])),
+                saveDirectory: world.folder, workFolder: nil)
+        }
+    }
+
+    private final class Counter { var value = 0 }
+
+    @Test("two leases of one session return the same controller instance, and only one is made")
+    func sameInstance() throws {
+        let world = try CtlWorld()
+        let sessions = registry(world)
+        let first = try sessions.acquire(for: context("s1"))
+        let second = try sessions.acquire(for: context("s1"))
+        #expect(try first.session().controller === second.session().controller)
+        #expect(sessions.madeCount == 1 && sessions.activeSessions == ["s1"])
+    }
+
+    @Test("a lease made from the widget's services (no tool call) shares the tools' controller")
+    func widgetAndToolShareTheInstance() throws {
+        let world = try CtlWorld()
+        let sessions = registry(world)
+        let tool = try sessions.acquire(for: context("s1"))
+        let widget = try sessions.acquire(sessionId: "s1", services: context("s1").services)
+        #expect(try tool.session().controller === widget.session().controller)
+        #expect(sessions.madeCount == 1)
+    }
+
+    @Test("different sessions never share a controller")
+    func differentSessionsDiffer() throws {
+        // One world per session, as live: each session's factory result is its own controller.
+        let first = try CtlWorld(), second = try CtlWorld()
+        let sessions = MailToolSessions(idleTimeout: .seconds(600)) { context, _ in
+            let world = context.sessionId == "s1" ? first : second
+            return MailToolSession(
+                controller: world.controller, saver: MailCtlDirectTransport(controller: world.controller, saveFolders: .init(roots: [])),
+                saveDirectory: world.folder, workFolder: nil)
+        }
+        let one = try sessions.acquire(for: context("s1"))
+        let two = try sessions.acquire(for: context("s2"))
+        let again = try sessions.acquire(for: context("s1"))
+        #expect(try one.session().controller !== two.session().controller)
+        #expect(try one.session().controller === again.session().controller)
+        #expect(sessions.madeCount == 2)
+    }
+
+    @Test("releasing one lease keeps the controller alive for the other; releasing twice gives back only one hold")
+    func releaseOneKeepsItAlive() async throws {
+        let world = try CtlWorld()
+        let sessions = registry(world, idle: .zero)
+        let first = try sessions.acquire(for: context("s1"))
+        let second = try sessions.acquire(for: context("s1"))
+        first.release()
+        first.release()                                          // a second release must not take the other's hold
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(first.isReleased && !second.isReleased)
+        #expect(sessions.activeSessions == ["s1"])
+        #expect(await world.controller.closeCount == 0)
+        #expect(try second.session().controller === world.controller)
+    }
+
+    @Test("the last release tears the controller down, and a released lease gives nothing out")
+    func lastReleaseTearsDown() async throws {
+        let world = try CtlWorld()
+        let sessions = registry(world, idle: .zero)
+        let first = try sessions.acquire(for: context("s1"))
+        let second = try sessions.acquire(for: context("s1"))
+        first.release()
+        second.release()
+        try await ctlEventually { sessions.activeSessions.isEmpty }
+        try await ctlEventually { await world.controller.closeCount == 1 }
+        for lease in [first, second] {
+            var failure: PluginToolFailure?
+            do { _ = try lease.session() } catch { failure = error as? PluginToolFailure }
+            #expect(lease.isReleased && failure?.code == "released")
+        }
+        // The next lease makes a new one.
+        let third = try sessions.acquire(for: context("s1"))
+        #expect(sessions.madeCount == 2 && !third.isReleased)
+    }
+
+    @Test("many tasks leasing and releasing at once: one controller per session, never closed while a lease is held")
+    func concurrentLeases() async throws {
+        let world = try CtlWorld()
+        let made = Counter()
+        let sessions = registry(world, made: made)
+        let held = try sessions.acquire(for: context("s1"))      // keeps s1 alive throughout
+        let ids = ["s1", "s2", "s3"]
+        let tasks = (0..<60).map { index in
+            Task { @MainActor () -> ObjectIdentifier? in
+                let id = ids[index % ids.count]
+                guard let lease = try? sessions.acquire(for: context(id)) else { return nil }
+                defer { lease.release() }
+                await Task.yield()
+                return (try? lease.session()).map { ObjectIdentifier($0.controller) }
+            }
+        }
+        var controllers: [ObjectIdentifier?] = []
+        for task in tasks { controllers.append(await task.value) }
+        #expect(controllers.allSatisfy { $0 != nil })
+        #expect(made.value == 3 && sessions.madeCount == 3, "one controller per session, however many leases")
+        #expect(Set(sessions.activeSessions) == Set(ids))
+        #expect(await world.controller.closeCount == 0)
+        held.release()
+    }
+
+    @Test("a tool call while the widget is open reads the same data from the same controller, and the widget's close leaves it open")
+    func toolAndWidgetReadTheSameData() async throws {
+        let world = try CtlWorld()
+        let rig = try Rig(world)
+        defer { rig.cleanUp() }
+        let source = MailControllerSource.leased(rig.sessions, sessionId: "s1", services: context("s1").services)
+        let widget = MailCtlDirectTransport(source: source)
+
+        let shown = try await widget.run(["mailbox", "list", "--json"])
+        #expect(shown.status == 0)
+        let widgetAccounts = try #require((try JSONSerialization.jsonObject(with: shown.stdout) as? [Any])?.count)
+
+        let tools = try await rig.call("list_mailboxes")
+        #expect(tools.field("accounts")?.items.count == widgetAccounts)
+        #expect(rig.sessions.madeCount == 1, "the widget and the tool run on one controller")
+        #expect(await world.controller.refreshCount == 1, "and so on one mirror of Mail's index")
+
+        widget.close()                                               // the tile is hidden: the widget's lease is given back
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(await world.controller.closeCount == 0, "the tools' session is still open")
+        let after = try await rig.call("list_mailboxes")
+        #expect(after.field("accounts")?.items.count == widgetAccounts)
+
+        // Used again after close, the widget leases again and still shares.
+        let reshown = try await widget.run(["mailbox", "list", "--json"])
+        #expect(reshown.status == 0 && rig.sessions.madeCount == 1)
+        widget.close()
+    }
+}
+
 private extension Data {
     /// The first element of a JSON array, as JSON.
     func firstElement() throws -> Data {

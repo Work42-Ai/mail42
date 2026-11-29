@@ -41,9 +41,58 @@ nonisolated extension MailCtl {
     }
 }
 
+/// Where a transport gets its controller, and what letting go of it means.
+///
+/// `fixed` is a controller of the transport's own: closing the transport closes it. `leased` shares the session's controller with
+/// the agent's tools (`MailToolSessions`): it holds a lease from the first use, and closing the transport only gives the lease
+/// back, so the tools' controller is not closed under them. Used again after `close()`, it takes a new lease.
+nonisolated final class MailControllerSource: Sendable {
+    private let get: @Sendable () async throws -> MailCtl.Controller
+    private let drop: @Sendable () -> Void
+
+    private init(get: @escaping @Sendable () async throws -> MailCtl.Controller, drop: @escaping @Sendable () -> Void) {
+        self.get = get
+        self.drop = drop
+    }
+
+    func controller() async throws -> MailCtl.Controller { try await get() }
+    func close() { drop() }
+
+    static func fixed(_ controller: MailCtl.Controller) -> MailControllerSource {
+        MailControllerSource(get: { controller }, drop: { Task { await controller.close() } })
+    }
+
+    #if os(macOS)
+    static func leased(_ sessions: MailToolSessions, sessionId: String, services: SessionServices) -> MailControllerSource {
+        let holder = LeaseHolder()
+        return MailControllerSource(
+            get: { try await holder.controller(sessions, sessionId, services) },
+            drop: { Task { await holder.release() } })
+    }
+
+    /// The one lease a source holds, touched only on the main actor (where the registry is).
+    @MainActor
+    private final class LeaseHolder: Sendable {
+        private var lease: MailToolSessions.Lease?
+
+        func controller(_ sessions: MailToolSessions, _ sessionId: String, _ services: SessionServices) throws -> MailCtl.Controller {
+            if let lease, !lease.isReleased { return try lease.session().controller }
+            let made = try sessions.acquire(sessionId: sessionId, services: services)
+            lease = made
+            return try made.session().controller
+        }
+
+        func release() {
+            lease?.release()
+            lease = nil
+        }
+    }
+    #endif
+}
+
 nonisolated final class MailCtlDirectTransport: MailTransport, Sendable {
 
-    private let controller: MailCtl.Controller
+    private let source: MailControllerSource
     private let pollInterval: Duration
     private let saveFolders: MailCtl.SaveFolders
     private let streams = Streams()
@@ -55,13 +104,20 @@ nonisolated final class MailCtlDirectTransport: MailTransport, Sendable {
     ///   - saveFolders: where `attachment save` may write (nowhere by default).
     ///   - beforeSaveOpen: a test hook, called with the validated folder after `attachment save` checked it and before it is opened.
     init(
-        controller: MailCtl.Controller, pollInterval: Duration = .seconds(4), saveFolders: MailCtl.SaveFolders = MailCtl.SaveFolders(),
+        source: MailControllerSource, pollInterval: Duration = .seconds(4), saveFolders: MailCtl.SaveFolders = MailCtl.SaveFolders(),
         beforeSaveOpen: (@Sendable (URL) -> Void)? = nil
     ) {
-        self.controller = controller
+        self.source = source
         self.pollInterval = pollInterval
         self.saveFolders = saveFolders
         self.beforeSaveOpen = beforeSaveOpen
+    }
+
+    convenience init(
+        controller: MailCtl.Controller, pollInterval: Duration = .seconds(4), saveFolders: MailCtl.SaveFolders = MailCtl.SaveFolders(),
+        beforeSaveOpen: (@Sendable (URL) -> Void)? = nil
+    ) {
+        self.init(source: .fixed(controller), pollInterval: pollInterval, saveFolders: saveFolders, beforeSaveOpen: beforeSaveOpen)
     }
 
     convenience init(
@@ -94,7 +150,7 @@ nonisolated final class MailCtlDirectTransport: MailTransport, Sendable {
     /// counter alone). The first state is what is there now (the widget has just read it); each later different one is a change,
     /// and carries the mailbox signature. It is looked at only while the stream has a consumer.
     func changes() -> AsyncStream<String> {
-        let controller = controller
+        let source = source
         let interval = pollInterval
         let streams = streams
         return AsyncStream { continuation in
@@ -102,7 +158,7 @@ nonisolated final class MailCtlDirectTransport: MailTransport, Sendable {
             let task = Task {
                 var last: MailCtl.ChangeToken?
                 while !Task.isCancelled {
-                    if let token = try? await controller.changeToken() {
+                    if let token = try? await source.controller().changeToken() {
                         if let last, token != last, !token.signature.isEmpty { continuation.yield(token.signature) }
                         last = token
                     }
@@ -121,8 +177,7 @@ nonisolated final class MailCtlDirectTransport: MailTransport, Sendable {
     /// Ends every `changes()` stream and lets go of the open index. The transport can be used again.
     func close() {
         streams.cancelAll()
-        let controller = controller
-        Task { await controller.close() }
+        source.close()
     }
 
     // MARK: Streams
@@ -167,7 +222,7 @@ nonisolated final class MailCtlDirectTransport: MailTransport, Sendable {
 
     private func mailbox(_ args: [String]) async throws -> MailCLIResult {
         guard Args.positionals(args).first == "list" else { throw Self.usage("usage: mailbox list [--json]") }
-        let trees = try await controller.mailboxTree()
+        let trees = try await source.controller().mailboxTree()
         return try Self.success(trees.map(JSON.tree))
     }
 
@@ -191,7 +246,7 @@ nonisolated final class MailCtlDirectTransport: MailTransport, Sendable {
             if let mailbox = Args.value(args, "-m") ?? Args.value(args, "--mailbox") {
                 options.mailbox = MailCtl.ListOptions.selector(mailbox)
             }
-            return try Self.success(try await controller.list(options).map(JSON.envelope))
+            return try Self.success(try await source.controller().list(options).map(JSON.envelope))
         case "search":
             // `envelope search from:alice is:unread` works unquoted too: the words are joined into one query.
             let query = words.dropFirst().joined(separator: " ")
@@ -199,7 +254,7 @@ nonisolated final class MailCtlDirectTransport: MailTransport, Sendable {
                 throw Self.usage("usage: envelope search \"<query>\" [--limit N]")
             }
             let limit = try Args.intFlag(args, "--limit", min: 1) ?? 50
-            let outcome = try await controller.search(query, limit: limit, headersOnly: args.contains("--headers"))
+            let outcome = try await source.controller().search(query, limit: limit, headersOnly: args.contains("--headers"))
             var result = try Self.success(outcome.records.map(JSON.envelope))
             // On stderr, so the JSON stays a plain array: how far back the message text was searched.
             if let note = outcome.note { result = MailCLIResult(status: 0, stdout: result.stdout, stderr: "mail42: \(note)\n") }
@@ -217,7 +272,7 @@ nonisolated final class MailCtlDirectTransport: MailTransport, Sendable {
         case "read": return try await read(args, words)
         case "thread":
             let id = try Args.messageID(words.dropFirst().first)
-            return try Self.success(try await controller.thread(id).map(JSON.envelope))
+            return try Self.success(try await source.controller().thread(id).map(JSON.envelope))
         case "resolve":
             guard let text = words.dropFirst().first, MailCtl.Link(string: text) != nil else {
                 throw Self.usage("usage: message resolve <mail42://message/\u{2026} link | id> [--prefer-mailbox <id>]")
@@ -227,7 +282,7 @@ nonisolated final class MailCtlDirectTransport: MailTransport, Sendable {
                 guard let id = Int64(value) else { throw Self.usage("--prefer-mailbox takes a mailbox id, not `\(value)`") }
                 preferred = id
             }
-            return try Self.success(JSON.envelope(try await controller.resolve(text, preferMailbox: preferred)))
+            return try Self.success(JSON.envelope(try await source.controller().resolve(text, preferMailbox: preferred)))
         default:
             throw Self.usage(
                 "usage: message read <id> [--text|--html|--headers] [--out <file>] | message thread <id> | message resolve <link|id> [--prefer-mailbox <id>]")
@@ -243,10 +298,10 @@ nonisolated final class MailCtlDirectTransport: MailTransport, Sendable {
 
         if let out = Args.value(args, "--out") {
             let file = URL(fileURLWithPath: (out as NSString).expandingTildeInPath)
-            let written = try await controller.read(id, mode: mode, out: file)
+            let written = try await source.controller().read(id, mode: mode, out: file)
             return try Self.success(["path": JSON.orNull(written.path), "body_unavailable": written.bodyUnavailable] as [String: Any])
         }
-        let message = try await controller.message(id, mode: mode, links: args.contains("--links"))
+        let message = try await source.controller().message(id, mode: mode, links: args.contains("--links"))
         return try Self.success([
             "envelope": JSON.envelope(message.envelope),
             "headers": message.headers,
@@ -266,7 +321,7 @@ nonisolated final class MailCtlDirectTransport: MailTransport, Sendable {
         switch words.first {
         case "list":
             let id = try Args.messageID(words.dropFirst().first)
-            return try Self.success(try await controller.attachments(id).map(JSON.attachment))
+            return try Self.success(try await source.controller().attachments(id).map(JSON.attachment))
         case "save":
             #if os(iOS)
             throw MailFailure(
@@ -291,7 +346,7 @@ nonisolated final class MailCtlDirectTransport: MailTransport, Sendable {
         let directory = URL(fileURLWithPath: (to as NSString).expandingTildeInPath, isDirectory: true)
         // Refused before anything is read, whatever the message holds (the name is only known after the read).
         _ = try MailCtl.containedSave(directory: directory, name: "attachment", folders: saveFolders)
-        let attachment = try await controller.attachmentData(id: id, part: part)
+        let attachment = try await source.controller().attachmentData(id: id, part: part)
         let target = try MailCtl.containedSave(directory: directory, name: attachment.filename, folders: saveFolders)
         let folder = target.deletingLastPathComponent()      // resolved: a link made after the check does not lead the write elsewhere
         beforeSaveOpen?(folder)
@@ -444,26 +499,26 @@ nonisolated final class MailCtlDirectTransport: MailTransport, Sendable {
             default:
                 throw Self.usage("mark takes read, unread, flagged or unflagged, not `\(words[1])`")
             }
-            let target = try await controller.resolve(words[0])
+            let target = try await source.controller().resolve(words[0])
             let result: MailActionResult
             switch state {
-            case "read": result = try await controller.mark(target.id, read: true)
-            case "unread": result = try await controller.mark(target.id, read: false)
-            case "flagged": result = try await controller.flag(target.id, color: color)
-            default: result = try await controller.unflag(target.id)
+            case "read": result = try await source.controller().mark(target.id, read: true)
+            case "unread": result = try await source.controller().mark(target.id, read: false)
+            case "flagged": result = try await source.controller().flag(target.id, color: color)
+            default: result = try await source.controller().unflag(target.id)
             }
             return try Self.done("mark", id: target.id, result)
         case "move":
             guard words.count >= 2 else { throw Self.usage("usage: move <id|link> <mailbox id|name>") }
-            let target = try await controller.resolve(words[0])
-            return try Self.done("move", id: target.id, try await controller.move(target.id, to: words[1]))
+            let target = try await source.controller().resolve(words[0])
+            return try Self.done("move", id: target.id, try await source.controller().move(target.id, to: words[1]))
         case "archive", "delete", "junk":
-            let target = try await controller.resolve(words.first ?? "")
+            let target = try await source.controller().resolve(words.first ?? "")
             let result: MailActionResult
             switch verb {
-            case "archive": result = try await controller.archive(target.id)
-            case "delete": result = try await controller.delete(target.id)
-            default: result = try await controller.junk(target.id)
+            case "archive": result = try await source.controller().archive(target.id)
+            case "delete": result = try await source.controller().delete(target.id)
+            default: result = try await source.controller().junk(target.id)
             }
             return try Self.done(verb, id: target.id, result)
         default:
@@ -476,14 +531,14 @@ nonisolated final class MailCtlDirectTransport: MailTransport, Sendable {
         guard let kind = words.first else { throw Self.usage(usage) }
         switch kind {
         case "new":
-            let result = try await controller.draft(.new(
+            let result = try await source.controller().draft(.new(
                 to: Args.values(args, "--to"), cc: Args.values(args, "--cc"), subject: Args.value(args, "--subject"),
                 body: Args.value(args, "--body")))
             return try Self.done("draft new", id: nil, result)
         case "reply", "reply-all", "forward":
-            let target = try await controller.resolve(words.dropFirst().first ?? "")
+            let target = try await source.controller().resolve(words.dropFirst().first ?? "")
             let draft: MailAct.Draft = kind == "forward" ? .forward : (kind == "reply" ? .reply : .replyAll)
-            return try Self.done("draft \(kind)", id: target.id, try await controller.draft(draft, of: target.id))
+            return try Self.done("draft \(kind)", id: target.id, try await source.controller().draft(draft, of: target.id))
         default:
             throw Self.usage(usage)
         }
@@ -491,8 +546,8 @@ nonisolated final class MailCtlDirectTransport: MailTransport, Sendable {
 
     private func open(_ args: [String]) async throws -> MailCLIResult {
         let id = try Args.messageID(Args.positionals(args).first)
-        let envelope = try await controller.resolve(String(id))
-        _ = try await controller.open(envelope.id)
+        let envelope = try await source.controller().resolve(String(id))
+        _ = try await source.controller().open(envelope.id)
         let url = envelope.messageID.flatMap { MailAct.messageURL(messageID: $0) }
         // `ok` is what `MailActionResult` (the widget's decode of an action's answer) requires.
         return try Self.success(["ok": true, "url": JSON.orNull(url), "opened": true] as [String: Any])
@@ -503,7 +558,7 @@ nonisolated final class MailCtlDirectTransport: MailTransport, Sendable {
     private func permissions(_ args: [String]) async throws -> MailCLIResult {
         switch args.first(where: { !$0.hasPrefix("-") }) {
         case nil:
-            let report = await controller.permissions()
+            let report = try await source.controller().permissions()
             let state: String
             switch report.access {
             case .granted: state = "granted"

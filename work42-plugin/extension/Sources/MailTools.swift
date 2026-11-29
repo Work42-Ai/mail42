@@ -248,11 +248,12 @@ nonisolated struct MailToolSession: Sendable {
     var workFolder: URL?
 }
 
-/// The controllers of the sessions whose tools were called, by session id. One is made on the first call, reused by the next ones,
-/// and dropped (index closed, working folder removed) once the session's tools have been idle for `idleTimeout`.
+/// The controllers of the sessions that use Mail (the agent's tools and the widget), by session id. One is made on the first
+/// use, shared by every user of the session (reference counted: see `Lease`), and dropped (index closed, working folder removed)
+/// once its last user let go and `idleTimeout` passed. A session never shares with another.
 ///
-/// Each session has its own working folder under the extension's, never the tile's: two controllers copying Apple's index to one
-/// file would overwrite each other's mirror.
+/// Each session has its own working folder under the extension's: two controllers copying Apple's index to one file would
+/// overwrite each other's mirror, which is why the widget takes the session's controller from here too.
 @MainActor
 final class MailToolSessions {
 
@@ -262,7 +263,7 @@ final class MailToolSessions {
 
     /// One controller of one session, from its making to its disposal. It has a working folder of its own (named for the session and
     /// this generation), so a disposal that runs late can only remove its own.
-    private final class Generation {
+    fileprivate final class Generation {
         let session: MailToolSession
         /// The calls running on it. While there is one, the controller is never expired or disposed.
         var leases = 0
@@ -295,13 +296,58 @@ final class MailToolSessions {
     /// The session ids that have a controller now.
     var activeSessions: Set<String> { Set(entries.keys) }
 
+    /// One hold on a session's controller. The agent's tools (one per call) and the Mail widget (one for as long as it is on
+    /// screen) each take their own and share the one controller, so the session has a single mirror of Apple's index.
+    /// `release()` gives the hold back, once: the controller is closed and its folder removed when the last hold of the session
+    /// is gone (after the idle time), and a released lease no longer gives out the session.
+    @MainActor
+    final class Lease {
+        private var held: Generation?
+        private let id: String
+        private let registry: MailToolSessions
+
+        fileprivate init(_ generation: Generation, session id: String, registry: MailToolSessions) {
+            held = generation
+            self.id = id
+            self.registry = registry
+        }
+
+        var isReleased: Bool { held == nil }
+
+        /// The session's controller and helpers; throws once the lease is released (the controller may be closed by then).
+        func session() throws -> MailToolSession {
+            guard let held else {
+                throw PluginToolFailure(
+                    code: "released", message: "The Mail controller of this session was already let go.",
+                    suggestion: "try again")
+            }
+            return held.session
+        }
+
+        /// Idempotent.
+        func release() {
+            guard let generation = held else { return }
+            held = nil
+            registry.endLease(of: generation, session: id)
+        }
+    }
+
+    /// A hold on `context`'s session controller (made now if the session has none), for the caller to release.
+    func acquire(for context: PluginToolContext) throws -> Lease {
+        Lease(try lease(context.sessionId, context), session: context.sessionId, registry: self)
+    }
+
+    /// The same, for the widget, which has the session's services but no tool call.
+    func acquire(sessionId: String, services: SessionServices) throws -> Lease {
+        try acquire(for: PluginToolContext(sessionId: sessionId, widgetId: "mail", invocationId: "widget", services: services))
+    }
+
     /// Runs `body` on the session's controller, holding a lease on it for as long as it runs: the idle time starts only when the
     /// session's last call ends, and a controller with a call running is never expired or disposed, however long the call takes.
     func withSession<T>(for context: PluginToolContext, _ body: (MailToolSession) async throws -> T) async throws -> T {
-        let id = context.sessionId
-        let generation = try lease(id, context)
-        defer { endLease(of: generation, session: id) }
-        return try await body(generation.session)
+        let lease = try acquire(for: context)
+        defer { lease.release() }
+        return try await body(lease.session())
     }
 
     private func lease(_ id: String, _ context: PluginToolContext) throws -> Generation {
@@ -320,7 +366,7 @@ final class MailToolSessions {
         return generation
     }
 
-    private func endLease(of generation: Generation, session id: String) {
+    fileprivate func endLease(of generation: Generation, session id: String) {
         generation.leases -= 1
         guard generation.leases == 0 else { return }
         if generation.retired {
@@ -396,6 +442,8 @@ final class MailToolSessions {
         if !sweptStaleFolders {
             sweptStaleFolders = true
             try? FileManager.default.removeItem(at: tools)
+            // Before 0.4.5 the widget kept its own mirror here, next to the tools'. Nothing uses it now: it is a copy of Apple's index.
+            for legacy in ["mirror", "accounts"] { try? FileManager.default.removeItem(at: base.appendingPathComponent(legacy, isDirectory: true)) }
         }
         let work = tools.appendingPathComponent(folderName, isDirectory: true)
         do {

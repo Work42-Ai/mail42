@@ -181,8 +181,15 @@ final class MailModel {
             return MailUnavailableTransport(
                 failure: MailFailure(code: "no_folder", message: "The Mail plugin couldn\u{2019}t prepare its folder."))
         }
+        // In a session the widget shares the session's controller with the agent's tools (one mirror of Mail's index per session).
+        if let sessionId = services.sessionId {
+            return MailCtlDirectTransport(
+                source: .leased(.shared, sessionId: sessionId, services: services), saveFolders: directConfiguration().saveFolders)
+        }
+        // Without one (the workspace home) there are no tools to share with: a controller of its own, in a folder of its own.
         return MailCtlDirectTransport(
-            disk: services.diskRead, automation: services.automation, directory: folder, configuration: directConfiguration())
+            disk: services.diskRead, automation: services.automation, directory: folder.appendingPathComponent("home", isDirectory: true),
+            configuration: directConfiguration())
         #else
         // The Mac runs the plugin's own `mail` tools for us (`services.pluginTools`), and the transport asks it for the counters
         // every few seconds while the tile is on screen, less often while it does not answer.
