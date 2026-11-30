@@ -210,9 +210,9 @@ final class MailModel {
         return folder
     }
 
-    /// Where Save Attachment puts a file: mail42's own folder in the real home, the one place a sandboxed extension may write
-    /// (`file_access` in plugin.yaml). The person's `~/Downloads` is not allowed there (Work42's manifest rules refuse it), so the
-    /// file is revealed in Finder after it is saved.
+    /// Where Save Attachment first puts a file: mail42's own folder in the real home, the one place a sandboxed extension may
+    /// write (`file_access` in plugin.yaml). Work 42 then copies it into `~/Downloads` (`services.folders`, the
+    /// `files-and-folders` target `~/Downloads` with `access: write`); with an older Work 42 it stays here and is revealed.
     static var attachmentsFolder: URL { RealHome.url.appendingPathComponent(".work42/mail42/attachments", isDirectory: true) }
 
     /// The temp folder Quick Look copies an attachment to is `<prefix><message id>`.
@@ -804,8 +804,21 @@ final class MailModel {
             nonisolated struct Saved: Decodable, Sendable { let path: String }
             let saved = try await mailStore.json(
                 Saved.self, ["attachment", "save", String(id), attachment.part, "--to", folder.path], priority: .opened)
-            services?.platform.reveal(URL(fileURLWithPath: saved.path))
-            show("Saved \(URL(fileURLWithPath: saved.path).lastPathComponent)")
+            let file = URL(fileURLWithPath: saved.path)
+            // Then into Downloads through Work 42 (SDK 3.7.0, files-and-folders with access: write): Work 42 picks a free name,
+            // never overwrites, and shows "Saved … to Downloads · Show in Finder" itself.
+            if let services {
+                do {
+                    let downloaded = try await services.folders.create(FolderCreateRequest(
+                        folder: "~/Downloads", name: file.lastPathComponent, source: .copy(path: file.path), reveal: true))
+                    show("Saved \(downloaded.lastPathComponent) to Downloads")
+                    return
+                } catch {
+                    // An older Work 42 (host lacks), or the person said no: keep the copy in mail42's own folder, as before.
+                }
+            }
+            services?.platform.reveal(file)
+            show("Saved \(file.lastPathComponent)")
         } catch let failure as MailFailure {
             show(failure.message)
         } catch {

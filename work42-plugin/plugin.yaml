@@ -22,4 +22,8 @@ permissions:
   - name: automation
     target: com.apple.mail
     reason: Marks, flags, moves, archives and drafts messages in Apple Mail.
+  - name: files-and-folders
+    target: ~/Downloads
+    access: write
+    reason: Saves the attachments you choose to Downloads.
 requires: []

@@ -906,7 +906,7 @@ struct MailControllerTests {
         #expect(world.automation.requests.isEmpty)
     }
 
-    @Test("a refused Apple Event is automation_denied, and a new message with recipients is unsupported_by_automation")
+    @Test("a refused Apple Event is automation_denied, and recipients on a draft Mail did not name are action_failed")
     func refusals() async throws {
         let world = try CtlWorld()
         var configuration = MailCtl.Configuration()
@@ -916,7 +916,9 @@ struct MailControllerTests {
             disk: world.bridge, automation: FakeAutomation { _ in AppleEventReply(errorNumber: -1743, errorMessage: "not allowed") },
             directory: world.folder.appendingPathComponent("again"), configuration: configuration)
         #expect(await ctlFailure { try await deniedController.mark(101, read: true) }?.code == "automation_denied")
-        #expect(await ctlFailure { try await world.controller.draft(.new(to: ["a@example.com"])) }?.code == "unsupported_by_automation")
+        // The world's fake Mail answers `make` with no reference, so there is no draft to add the recipient to (SDK 3.7.0 can
+        // express recipients now; MailActionsTests has the exact requests when Mail names the draft).
+        #expect(await ctlFailure { try await world.controller.draft(.new(to: ["a@example.com"])) }?.code == "action_failed")
     }
 
     @Test("open needs the Message-ID, and sends Mail its message:// link")

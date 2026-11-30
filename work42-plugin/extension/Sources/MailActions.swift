@@ -9,11 +9,14 @@
 // id). Every action first asks Mail for that message's id, as the CLI's script did, so a message that moved or was deleted is
 // "not found" rather than an obscure Mail error.
 //
-// What the typed surface cannot say (Work42's `AppleEventBuilder`, which only knows the values of `AppleEventValue`):
-//   · a `whose` test (the CLI's fallback "first message whose message id is …"): there is no comparison descriptor;
-//   · an insertion location (`at end of to recipients`): a `.record` is sent as a plain record, never an `insl`.
-// So a message whose row id no longer points at it is not found by Message-ID here, and a new draft cannot be given recipients;
-// that one case answers `unsupported_by_automation` instead of guessing at a shape the host would not build.
+// SDK 3.7.0 added the two shapes the CLI's script used and the typed surface lacked (WOR-900):
+//   · a `whose` test: when Mail no longer has the message under its row id, it is looked up by Message-ID
+//     (`id of messages of <mailbox> whose message id is …`), in its own mailbox, then the account's INBOX, then its archive,
+//     one mailbox per event, never a loop over every mailbox;
+//   · an insertion location: a new draft gets its To and Cc recipients with `make new to recipient at end of to recipients of
+//     <draft>`, one event per address.
+// The class and property codes are Mail's (`sdef /System/Applications/Mail.app`): to recipient 'trcp', cc recipient 'crcp',
+// address 'radd', message id 'meid'.
 
 import Foundation
 import Work42PluginKit
@@ -33,6 +36,8 @@ nonisolated enum MailAct {
         static let mailbox: AppleEventCode = "mbxp"
         static let account: AppleEventCode = "mact"
         static let outgoingMessage: AppleEventCode = "bcke"
+        static let toRecipient: AppleEventCode = "trcp"
+        static let ccRecipient: AppleEventCode = "crcp"
         static let property: AppleEventCode = "prop"
         // Specifier forms
         static let byName: AppleEventCode = "name"
@@ -46,6 +51,8 @@ nonisolated enum MailAct {
         static let subject: AppleEventCode = "subj"
         static let content: AppleEventCode = "ctnt"
         static let visible: AppleEventCode = "pvis"
+        static let address: AppleEventCode = "radd"
+        static let messageID: AppleEventCode = "meid"
         // Events: core suite
         static let core: AppleEventCode = "core"
         static let setData: AppleEventCode = "setd"
@@ -208,6 +215,43 @@ nonisolated enum MailAct {
             AppleEventField(Code.newClass, .type(Code.outgoingMessage)),
             AppleEventField(Code.properties, .record(fields)),
         ])
+    }
+
+    /// `make new to recipient at end of to recipients of <draft> with properties {address: …}` (or a cc recipient).
+    static func addRecipient(_ kind: AppleEventCode, address: String, to draft: AppleEventValue) -> AppleEventRequest {
+        request(Code.core, Code.create, [
+            AppleEventField(Code.newClass, .type(kind)),
+            AppleEventField(Code.insertHere, .insertionLocation(AppleEventInsertionLocation(
+                object: .every(kind, of: draft), position: AppleEventInsertionLocation.end))),
+            AppleEventField(Code.properties, .record([AppleEventField(Code.address, .string(address))])),
+        ])
+    }
+
+    /// `id of messages of <mailbox> whose message id is <Message-ID>`: the row ids Mail has for that Message-ID there.
+    static func find(messageID: String, account: String, path: [String]) -> AppleEventRequest {
+        let bare = messageID.trimmingCharacters(in: CharacterSet(charactersIn: "<> \n\t"))
+        let test = AppleEventValue.comparison(AppleEventComparison(
+            op: AppleEventComparison.equals, lhs: .property(Code.messageID, of: .examined), rhs: .string(bare)))
+        let messages = AppleEventValue.object(.whose(Code.message, in: mailboxSpecifier(account: account, path: path), test))
+        return request(Code.core, Code.getData, [AppleEventField(.directObject, .property(Code.id, of: messages))])
+    }
+
+    /// Where to look a message up by Message-ID, in order: the mailbox the index says, the account's INBOX, its archive.
+    static func searchPaths(for target: Target) -> [[String]] {
+        var paths: [[String]] = []
+        for path in [target.mailboxPath, ["INBOX"], target.archivePath].compactMap({ $0 }) where !paths.contains(path) {
+            paths.append(path)
+        }
+        return paths
+    }
+
+    /// The first row id in Mail's answer to `find`: an integer, or a list of them.
+    static func firstID(in value: AppleEventValue?) -> Int64? {
+        switch value {
+        case .int(let id): return Int64(id)
+        case .list(let items): return items.lazy.compactMap { firstID(in: $0) }.first
+        default: return nil
+        }
     }
 
     static func activate() -> AppleEventRequest { request(Code.misc, Code.activate) }
@@ -374,9 +418,18 @@ extension MailAct {
         /// `.new` needs no message (`rowid` is ignored); the others open a draft of that message.
         func draft(_ kind: Draft, of rowid: Int64? = nil) async throws -> MailActionResult {
             if case .new(let to, let cc, let subject, let body) = kind {
-                guard to.isEmpty, cc.isEmpty else { throw MailAct.unsupported("recipients on a new message (an insertion location)") }
                 return try await gate.run {
-                    _ = try await self.send(MailAct.newDraft(subject: subject, body: body))
+                    let created = try await self.send(MailAct.newDraft(subject: subject, body: body))
+                    let recipients = to.map { (Code.toRecipient, $0) } + cc.map { (Code.ccRecipient, $0) }
+                    if !recipients.isEmpty {
+                        // Mail answers `make` with the new draft's reference; the recipients are made inside it.
+                        guard let draft = created.value, case .object = draft else {
+                            throw MailAct.actionFailed("Mail made the draft but did not say which one, so its recipients could not be added")
+                        }
+                        for (kind, address) in recipients {
+                            _ = try await self.send(MailAct.addRecipient(kind, address: address, to: draft))
+                        }
+                    }
                     _ = try await self.send(MailAct.activate())
                     return MailActionResult(ok: true, link: nil)
                 }
@@ -413,9 +466,34 @@ extension MailAct {
             let target: Target
             if let known { target = known } else { target = try await resolve(rowid) }
             return try await gate.run {
-                _ = try await self.send(MailAct.lookup(target), lookup: true)
-                let link = try await body(target)
+                let found = try await self.locate(target)
+                let link = try await body(found)
                 return MailActionResult(ok: true, link: link)
+            }
+        }
+
+        /// The message where Mail has it now: under its row id, or else found again by its Message-ID (one mailbox per event).
+        private func locate(_ target: Target) async throws -> Target {
+            do {
+                _ = try await send(MailAct.lookup(target), lookup: true)
+                return target
+            } catch let failure as MailFailure where failure.code == MailAct.notFound.code {
+                guard let messageID = target.messageID, !messageID.isEmpty else { throw failure }
+                for path in MailAct.searchPaths(for: target) {
+                    let reply: AppleEventReply
+                    do {
+                        reply = try await send(MailAct.find(messageID: messageID, account: target.accountName, path: path), lookup: true)
+                    } catch let missing as MailFailure where missing.code == MailAct.notFound.code {
+                        continue
+                    }
+                    if let rowid = MailAct.firstID(in: reply.value) {
+                        var moved = target
+                        moved.rowid = rowid
+                        moved.mailboxPath = path
+                        return moved
+                    }
+                }
+                throw failure
             }
         }
 

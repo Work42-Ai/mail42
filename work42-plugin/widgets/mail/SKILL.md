@@ -32,7 +32,7 @@ Nothing here ever sends.
 - **Reader:** the conversation is a stack of messages, one open at a time (click a line to open it, click the open
   one's top line to fold it; ← → step through it). Highlight text to comment on it. The user's own messages and
   address show their Work42 name and photo instead of "You". Each message has an avatar (the same colours as Meet42 for the same person), sender, `mailbox · account`, date, subject,
-  To/Cc and a **Details** toggle; attachment cards (Quick Look, Save: into `~/.work42/mail42/attachments`, shown in Finder); the message in Work42's theme
+  To/Cc and a **Details** toggle; attachment cards (Quick Look, Save: into `~/Downloads` through Work 42, which never overwrites and shows "Saved … to Downloads · Show in Finder"; with a Work 42 older than SDK 3.7.0, into `~/.work42/mail42/attachments`, shown in Finder); the message in Work42's theme
   (ordinary mail takes the app's font, colours and accent; designed mail, such as newsletters, stays as designed on a
   light card), earlier quoted text folded behind "Show quoted text". Links open through Work42's Open Link.
 - **mail42:// links:** clicking `mail42://message/<id>?mid=<Message-ID>` anywhere in Work42 reveals this tile and

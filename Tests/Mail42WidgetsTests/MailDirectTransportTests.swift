@@ -469,10 +469,13 @@ struct MailDirectTransportTests {
         try expectFailure(try await world.transport.run(["mark", "103", "maybe", "--json"]), status: 2, code: "usage")
         try expectFailure(try await world.transport.run(["mark", "103", "flagged", "--color", "mauve", "--json"]), status: 2, code: "usage")
         try expectFailure(try await world.transport.run(["mark", "999", "read", "--json"]), status: 2, code: "not_found")
-        try expectFailure(
-            try await world.transport.run(["draft", "new", "--to", "a@example.com", "--json"]), status: 1, code: "unsupported_by_automation")
         try expectFailure(try await world.transport.run(["serve", "--json"]), status: 2, code: "usage")
         #expect(world.automation.requests.isEmpty)
+        // Recipients on a new draft are expressible since SDK 3.7.0; this fake Mail answers `make` with no reference, so only the
+        // draft is made and the recipient has nowhere to go.
+        try expectFailure(
+            try await world.transport.run(["draft", "new", "--to", "a@example.com", "--json"]), status: 1, code: "action_failed")
+        #expect(world.automation.requests.count == 1)
     }
 
     // MARK: Permissions and failures

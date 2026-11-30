@@ -224,15 +224,89 @@ nonisolated final class FakeAutomation: WidgetAutomationService, @unchecked Send
         ])
     }
 
-    @Test func newDraftWithRecipientsIsNotExpressible() async {
+    /// `make new <kind> at end of <kind>s of <draft> with properties {address: …}`, written out by hand.
+    static func recipient(_ kind: AppleEventCode, _ address: String, of draft: AppleEventValue) -> AppleEventRequest {
+        let every: AppleEventValue = .object(.init(desiredClass: kind, container: draft, form: "indx", data: .enumerator("all ")))
+        return request("core", "crel", [
+            .init("kocl", .type(kind)),
+            .init("insh", .insertionLocation(.init(object: every, position: "end "))),
+            .init("prdt", .record([.init("radd", .string(address))])),
+        ])
+    }
+
+    @Test func newDraftWithTwoToAndOneCcAddsEachRecipientToTheDraftMailMade() async throws {
+        let draft: AppleEventValue = .object(.init(desiredClass: "bcke", form: "ID  ", data: .int(7)))
+        let fake = FakeAutomation { request in
+            request.eventID == "crel" && request.parameters.first?.value == .type("bcke") ? AppleEventReply(value: draft) : AppleEventReply()
+        }
+        _ = try await controller(fake).draft(.new(to: ["ada@example.com", "bo@example.com"], cc: ["cy@example.com"], subject: "Hi"))
+        #expect(fake.requests == [
+            Self.request("core", "crel", [
+                .init("kocl", .type("bcke")),
+                .init("prdt", .record([.init("pvis", .bool(true)), .init("subj", .string("Hi"))])),
+            ]),
+            Self.recipient("trcp", "ada@example.com", of: draft),
+            Self.recipient("trcp", "bo@example.com", of: draft),
+            Self.recipient("crcp", "cy@example.com", of: draft),
+            Self.activate,
+        ])
+    }
+
+    @Test func newDraftWithRecipientsFailsWhenMailDoesNotSayWhichDraft() async {
         let fake = FakeAutomation()
         do {
             _ = try await controller(fake).draft(.new(to: ["a@example.com"]))
             Issue.record("expected a failure")
         } catch let failure as MailFailure {
-            #expect(failure.code == "unsupported_by_automation")
+            #expect(failure.code == "action_failed")
         } catch { Issue.record("unexpected \(error)") }
-        #expect(fake.requests.isEmpty)
+        #expect(fake.requests.count == 1, "only the draft was made; no recipient was sent to nowhere")
+    }
+
+    /// `id of messages of <mailbox> whose message id is "CAF7x9Q@mail.gmail.com"`, written out by hand.
+    static func findByMessageID(in mailbox: AppleEventValue) -> AppleEventRequest {
+        let examinedID: AppleEventValue = .object(.init(desiredClass: "prop", container: .examined, form: "prop", data: .type("meid")))
+        let test: AppleEventValue = .comparison(.init(op: "=   ", lhs: examinedID, rhs: .string("CAF7x9Q@mail.gmail.com")))
+        let messages: AppleEventValue = .object(.init(desiredClass: "mssg", container: mailbox, form: "test", data: test))
+        return request("core", "getd", [.init(.directObject, .object(.init(desiredClass: "prop", container: messages, form: "prop", data: .type("ID  "))))])
+    }
+
+    @Test func aMovedMessageIsFoundAgainByMessageIDOneMailboxAtATime() async throws {
+        // Mail no longer has row 48213 in INBOX; the Message-ID is not in INBOX either, but is in All Mail as row 90001.
+        let notThere = AppleEventReply(errorNumber: -1728, errorMessage: "Can't get message")
+        let lookup = Self.lookup, inInbox = Self.findByMessageID(in: Self.inboxBox), inAllMail = Self.findByMessageID(in: Self.allMail())
+        let fake = FakeAutomation { request in
+            if request == lookup { return notThere }
+            if request == inInbox { return AppleEventReply(value: .list([])) }
+            if request == inAllMail { return AppleEventReply(value: .list([.int(90001)])) }
+            return AppleEventReply()
+        }
+        _ = try await controller(fake).mark(48213, read: true)
+        let moved: AppleEventValue = .object(.init(desiredClass: "mssg", container: Self.allMail(), form: "ID  ", data: .int(90001)))
+        #expect(fake.requests == [
+            Self.lookup,
+            Self.findByMessageID(in: Self.inboxBox),
+            Self.findByMessageID(in: Self.allMail()),
+            Self.request("core", "setd", [
+                .init(.directObject, .object(.init(desiredClass: "prop", container: moved, form: "prop", data: .type("isrd")))),
+                .init("data", .bool(true)),
+            ]),
+        ])
+    }
+
+    @Test func aMessageFoundNowhereIsNotFoundAndNothingIsChanged() async {
+        let fake = FakeAutomation { request in
+            request.eventID == "getd" ? AppleEventReply(errorNumber: -1728, errorMessage: "Can't get") : AppleEventReply()
+        }
+        do {
+            _ = try await controller(fake).mark(48213, read: true)
+            Issue.record("expected not_found")
+        } catch let failure as MailFailure {
+            #expect(failure.code == "not_found")
+        } catch { Issue.record("unexpected \(error)") }
+        // The lookup, then INBOX and the archive (the message's own mailbox is INBOX): never a setd.
+        #expect(fake.requests.count == 3)
+        #expect(!fake.requests.contains { $0.eventID == "setd" })
     }
 
     @Test func openSendsMailsMessageLinkAsAGetURLEvent() async throws {
@@ -334,7 +408,8 @@ nonisolated final class FakeAutomation: WidgetAutomationService, @unchecked Send
         let fake = FakeAutomation { _ in AppleEventReply(errorNumber: -1728, errorMessage: "Can’t get message id 48213") }
         let said = await failure(fake) { try await $0.delete(48213) }
         #expect(said?.code == "not_found")
-        #expect(fake.requests == [Self.lookup])
+        // The row id, then the Message-ID in INBOX and in the archive (SDK 3.7.0); the delete itself is never sent.
+        #expect(fake.requests == [Self.lookup, Self.findByMessageID(in: Self.inboxBox), Self.findByMessageID(in: Self.allMail())])
     }
 
     @Test func aRowTheIndexNoLongerHasIsNotFoundWithoutAskingMail() async {
