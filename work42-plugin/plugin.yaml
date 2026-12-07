@@ -1,6 +1,6 @@
 manifest_version: 2
 name: mail42
-version: 0.5.0
+version: 0.6.0
 description: >
   Local email for you and your agents, with no command-line tool or background service to install. Provides the Mail widget
   (a lightweight reader over every Apple Mail account, with highlight-to-comment) and the `mail` MCP tools that let agents search,
@@ -8,7 +8,7 @@ description: >
   Full Disk Access permission and acts on mail (mark, flag, move, archive, delete, reply drafts) through its Automation permission for
   Mail. The iPad uses the same tools on your paired Mac. Needs Work 42 with SDK 3.7.0 or later.
 author: work42
-sdk_version: 3.5.0
+sdk_version: 4.0.0
 runtime: extension
 extension_bundle_id: com.work42.mail42.extension
 file_access:
